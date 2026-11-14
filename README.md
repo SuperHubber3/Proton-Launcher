@@ -33,6 +33,17 @@ Steam overlay, or launch a second program after the game starts.
 - Lets you open, replace, or delete a prefix from the toolbar.
 - Switches between accounts already saved by Steam and can disable Steam's
   shader pre-caching during the switch.
+- Upgrades DLSS, FSR 4, XeSS, and Streamline, enables OptiScaler through
+  Proton builds that support it, and controls lsfg-vk frame generation per
+  profile.
+- Launches games from the command line or from per-game desktop shortcuts.
+- Runs winetricks, protontricks, and `wineserver -k` against a game's prefix.
+- Installs, updates, and removes GE-Proton, Proton-CachyOS, DW-Proton, and
+  Proton-EM builds.
+- Backs up save folders inside a prefix before each launch and restores them.
+- Tracks playtime and supports favourites, hidden games, Steam artwork, and
+  sorting by recent or total play.
+- Exports profiles to JSON files and imports them for another game or machine.
 
 ## Requirements
 
@@ -174,11 +185,51 @@ offload variables for the NVIDIA driver, or `DRI_PRIME` and Mesa's device-select
 variables for Mesa drivers, plus `VK_LOADER_DRIVERS_SELECT` so DXVK and VKD3D
 cannot pick another card. With Gamescope enabled, Gamescope also receives
 `--prefer-vk-device`. If the saved GPU is missing at launch, the launch stops
-with an error instead of using another card. **Discrete GPU
+with an error instead of using another card. On a system with more than one
+NVIDIA GPU, the NVIDIA cards cannot be chosen individually, because the
+driver's offload variables only select "the" NVIDIA GPU. **Discrete GPU
 (switcheroo-control)** runs the command through `switcherooctl`, which selects
 the system's first discrete GPU. With WeMod, the GPU choice applies to the game
 only. Custom environment entries still apply; an enabled toggle or GPU choice
 takes precedence when both set the same variable.
+
+### Upscaling and frame generation
+
+The **Upscaling** tab in **Configure** has two groups.
+
+**Proton upscaler upgrades** set variables that GE-Proton, Proton-CachyOS,
+DW-Proton, and Proton-EM read:
+
+| Option | Variable |
+| --- | --- |
+| Upgrade DLSS | `PROTON_DLSS_UPGRADE` |
+| DLSS indicator | `PROTON_DLSS_INDICATOR` |
+| Upgrade NVIDIA Streamline | `PROTON_STREAMLINE_UPGRADE` |
+| Upgrade FSR 3.1 to FSR 4 | `PROTON_FSR4_UPGRADE` |
+| FSR 4 indicator | `PROTON_FSR4_INDICATOR` |
+| Upgrade XeSS | `PROTON_XESS_UPGRADE` |
+| Use OptiScaler | `PROTON_USE_OPTISCALER` |
+| NVIDIA Reflex for Vulkan games | `DXVK_NVAPI_VKREFLEX` |
+
+The launcher checks the selected Proton build's `proton` script for each
+variable and disables options the build does not read. Proton downloads the
+DLLs into the prefix on the next launch. To pin a version, set it in the
+profile environment, for example `PROTON_DLSS_UPGRADE=310.2.1.0`; the toggle
+keeps that value.
+
+**Lossless Scaling frame generation** controls the
+[lsfg-vk](https://lsfg-vk.dev) 2.x Vulkan layer for Proton and native games:
+
+- **Use lsfg-vk configuration** changes nothing; profiles in
+  `~/.config/lsfg-vk/conf.toml` apply by executable name.
+- **Disabled for this game** sets `DISABLE_LSFGVK=1`.
+- **Use a configured profile** sets `LSFGVK_PROFILE` to a profile name from
+  that file.
+- **Custom settings** sets `LSFGVK_ENV=1` with `LSFGVK_MULTIPLIER`,
+  `LSFGVK_FLOW_SCALE`, and `LSFGVK_PERFORMANCE_MODE`.
+
+lsfg-vk needs Lossless Scaling's DLL from Steam; follow its own setup guide.
+With WeMod, these variables apply to the game only.
 
 ## Steam and overlay options
 
@@ -303,7 +354,9 @@ The default is:
 ~/.local/state/proton-launcher/
 ```
 
-Active sessions are restored when the GUI starts again. When closing the
+Active sessions are restored when the GUI starts again. A follow-up that is
+still waiting for its program stops on its own when its game exits, even when
+the window is closed. When closing the
 window, you can hide to the tray, keep sessions running, stop everything, or
 cancel.
 
@@ -312,6 +365,119 @@ visible output and the target of **Stop Game**, **Stop Follow-up**, **Stop All
 for Game**, **Clear**, and **Copy**. Sessions for other games keep running, and
 they do not disable **Launch** for the selected game. Use **Tools > Stop all
 running sessions** when you need to stop every game at once.
+
+## Prefix tools
+
+**Tools > Prefix tools** works on the selected game's prefix:
+
+- **Winetricks** opens the winetricks GUI.
+- **Install components** installs common verbs such as `vcrun2022`,
+  `d3dcompiler_47`, and `dotnet48`, or any verbs you type, without prompts.
+- **Protontricks** opens protontricks for a Steam game. Protontricks uses the
+  Proton version Steam assigned to the game.
+- **Stop all Wine processes in the prefix** runs `wineserver -k`.
+
+Winetricks runs with the profile's Proton Wine, `wineserver`, and
+`WINEPREFIX=<prefix>/pfx`. If `winetricks` is not installed, the copy bundled
+with GE-Proton is used. Launch the game once first so the prefix exists. Tool
+output appears in the game's console with a `[tool]` prefix.
+
+## Proton builds
+
+**Tools > Proton builds** manages community builds in a Steam install's
+`compatibilitytools.d` folder:
+
+| Build | GitHub repository |
+| --- | --- |
+| GE-Proton | `GloriousEggroll/proton-ge-custom` |
+| Proton-CachyOS | `CachyOS/proton-cachyos` |
+| DW-Proton | `dawn-winery/dwproton-mirror` |
+| Proton-EM | `BananaWorks07/Proton` |
+
+- **Available** lists recent releases. **Install** downloads the selected
+  release; **Update** installs the newest release of every build you already
+  have.
+- Proton-CachyOS offers an x86-64-v3 variant. The dialog selects it when the
+  CPU supports it, and you can change it.
+- **Installed** shows each build, how many Steam games use it, and whether it
+  is Steam's default. Removing a build that Steam uses asks first.
+- Downloads are checked against GitHub's published digest and the release's
+  checksum file when either exists. Archives that would write outside the build
+  folder are rejected.
+- Folders created by ProtonPlus, such as `Proton-GE Latest`, are recognized by
+  their `version` file.
+
+Release lists are cached for 15 minutes under
+`~/.cache/proton-launcher/proton-builds`. Set `GITHUB_TOKEN` to raise GitHub's
+rate limit. Proton-CachyOS `.tar.zst` archives need Python 3.14 or the `zstd`
+command. Restart Steam after installing or removing builds so it sees them;
+Proton Launcher rescans its own list immediately.
+
+Flatpak (`~/.var/app/com.valvesoftware.Steam/data/Steam`) and Snap Steam
+installs are detected as well, both here and for game discovery.
+
+## Save backups
+
+**Tools > Save backups** keeps zip snapshots of a game's save folders.
+
+1. Add the save folders. **Add suggested** lists likely folders in the prefix,
+   ranked by name match and recent changes. Paths inside the prefix are stored
+   as `%USERPROFILE%`, `%APPDATA%`, `%LOCALAPPDATA%`, `%LOCALAPPDATA%Low`, or
+   `C:\` so they survive a prefix move.
+2. Enable **Back up before every launch**, or use **Back up now**.
+3. Set how many backups to keep. Automatic backups are pruned first.
+
+A backup is skipped when nothing changed since the previous one. **Restore**
+first saves the current state as a `before-restore` backup, then replaces the
+folders. Stop the game before restoring. Backups larger than 2 GiB and folders
+such as the whole prefix, `drive_c`, or the user profile are refused.
+
+Backups are stored under `~/.local/share/proton-launcher/save-backups`. If a
+before-launch backup fails, the launcher asks whether to launch anyway.
+
+## Library and playtime
+
+- **☆** next to the game list marks a favourite. Favourites stay at the top.
+- **View > Hide this game** removes the selected game from the list.
+  **View > Show hidden games** lists hidden games again.
+- **View** sorts by name, recently played, or most played.
+- The game list and the header image use artwork Steam has already cached
+  under `appcache/librarycache` and custom images under
+  `userdata/*/config/grid`. Nothing is downloaded.
+
+Playtime counts launches made through Proton Launcher, including **Launch
+through Steam**. It is recorded when the game exits, even if the window was
+closed in the meantime; the total updates the next time the launcher starts.
+
+**File > Export profile** writes the current profile to a JSON file. Paths
+inside the game's install folder are stored relative to it. **File > Import
+profile** adds the file as a new named profile for the selected game. The
+import maps the Proton build by name and falls back to the default Proton when
+that build is missing. The GPU choice is not carried over between machines.
+
+## Command line and desktop shortcuts
+
+```bash
+./run.sh --list                                   # games, references, profiles
+./run.sh --launch "ELDEN RING"                    # by name
+./run.sh --launch steam:1245620 --profile Modded  # by reference and profile
+./run.sh --hidden                                 # start in the tray
+```
+
+`--launch` accepts a game name, a unique part of a name, a Steam app ID,
+`steam:APPID`, `shortcut:APPID`, or a full key from `--list`. `--profile`
+accepts a profile name or ID and defaults to the last-used profile.
+
+Only one launcher runs at a time. A second invocation passes its request to the
+running window and exits; a rejected request exits with status 1 and prints
+the reason. When `--launch` starts a new launcher, it stays in the system tray
+until that game exits, then quits. Without a system tray it quits right after
+the launch; the game keeps running.
+
+**Tools > Create desktop shortcut** writes an entry for the selected game and
+saved profile to `~/.local/share/applications`, and optionally to the desktop.
+It uses the game's Steam icon when one is cached. **Tools > Remove desktop
+shortcuts** deletes only entries the launcher created.
 
 ## Discovery and settings
 

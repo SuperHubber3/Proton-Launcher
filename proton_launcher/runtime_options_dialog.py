@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -19,8 +20,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .gpus import GpuDevice, detect_gpus
+from .gpus import GpuDevice, detect_gpus, nvidia_selectable
 from .models import LaunchProfile
+from .upscalers import (
+    UPSCALER_SWITCHES,
+    detect_lsfg,
+    lsfg_config_path,
+    lsfg_profile_names,
+    supported_switches,
+)
 
 DISCRETE_GPU_CHOICE = "switcheroo"
 
@@ -31,16 +39,19 @@ class RuntimeOptionsDialog(QDialog):
         profile: LaunchProfile,
         parent=None,
         gpus: list[GpuDevice] | None = None,
+        proton_path: str = "",
     ):
         super().__init__(parent)
         self.gpus = detect_gpus() if gpus is None else gpus
+        self.proton_path = proton_path or profile.proton_path
         self.setWindowTitle("Launch options")
-        self.resize(600, 520)
+        self.resize(640, 700)
 
         self.tabs = QTabWidget()
         self.tabs.addTab(self._general_tab(profile), "General")
         self.tabs.addTab(self._gamescope_tab(profile), "Gamescope")
         self.tabs.addTab(self._troubleshooting_tab(profile), "Troubleshooting")
+        self.tabs.addTab(self._upscaling_tab(profile), "Upscaling")
         if profile.launch_wemod:
             self.tabs.setTabEnabled(1, False)
             self.tabs.setTabToolTip(
@@ -135,11 +146,16 @@ class RuntimeOptionsDialog(QDialog):
             combo.setItemData(1, "switcherooctl is not installed", Qt.ToolTipRole)
         for gpu in self.gpus:
             combo.addItem(gpu.label, gpu.slot)
-            combo.setItemData(
-                combo.count() - 1,
-                f"PCI {gpu.slot} · {gpu.vendor_id}:{gpu.device_id} · {gpu.driver}",
-                Qt.ToolTipRole,
-            )
+            tooltip = f"PCI {gpu.slot} · {gpu.vendor_id}:{gpu.device_id} · {gpu.driver}"
+            if not nvidia_selectable(gpu, self.gpus):
+                item = combo.model().item(combo.count() - 1)
+                if item is not None and profile.gpu_device.strip().lower() != gpu.slot:
+                    item.setEnabled(False)
+                tooltip = (
+                    "The NVIDIA driver cannot target one of several NVIDIA GPUs\n"
+                    + tooltip
+                )
+            combo.setItemData(combo.count() - 1, tooltip, Qt.ToolTipRole)
         selected = profile.gpu_device.strip().lower()
         if selected:
             index = combo.findData(selected)
@@ -250,8 +266,114 @@ class RuntimeOptionsDialog(QDialog):
         form.addRow("", note)
         return tab
 
+    def _upscaling_tab(self, profile: LaunchProfile) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        proton_group = QGroupBox("Proton upscaler upgrades")
+        proton_form = QVBoxLayout(proton_group)
+        supported = (
+            set()
+            if profile.use_native_runtime or not self.proton_path
+            else supported_switches(self.proton_path)
+        )
+        self.upscaler_checks: dict[str, QCheckBox] = {}
+        for switch in UPSCALER_SWITCHES:
+            checkbox = QCheckBox(switch.label)
+            checkbox.setChecked(bool(getattr(profile, switch.field)))
+            tooltip = f"{switch.tooltip}\n{switch.variable}=1"
+            if switch.variable not in supported:
+                checkbox.setEnabled(False)
+                tooltip = (
+                    "Requires the native Linux runtime to be off"
+                    if profile.use_native_runtime
+                    else "The selected Proton build does not support this; use "
+                    "GE-Proton, Proton-CachyOS, DW-Proton or Proton-EM"
+                ) + f"\n{switch.variable}"
+            checkbox.setToolTip(tooltip)
+            self.upscaler_checks[switch.field] = checkbox
+            proton_form.addWidget(checkbox)
+        note = QLabel(
+            "Upgrades download DLLs on first launch. To pin a version, add it to "
+            "the profile environment, for example PROTON_DLSS_UPGRADE=310.2.1.0."
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: palette(mid);")
+        proton_form.addWidget(note)
+        layout.addWidget(proton_group)
+
+        lsfg_group = QGroupBox("Lossless Scaling frame generation (lsfg-vk)")
+        lsfg_form = QFormLayout(lsfg_group)
+        install = detect_lsfg()
+        if install is None:
+            status = "lsfg-vk is not installed"
+        elif install.legacy:
+            status = f"lsfg-vk 1.x found ({install.manifest}); 2.0 or newer is needed"
+        else:
+            status = f"lsfg-vk {install.version or '2'} found"
+        lsfg_form.addRow("Status", QLabel(status))
+        self.lsfg_mode = QComboBox()
+        for label, value in (
+            ("Use lsfg-vk configuration", "auto"),
+            ("Disabled for this game", "off"),
+            ("Use a configured profile", "profile"),
+            ("Custom settings", "custom"),
+        ):
+            self.lsfg_mode.addItem(label, value)
+        self.lsfg_mode.setItemData(
+            0,
+            f"Profiles in {lsfg_config_path()} decide by executable name",
+            Qt.ToolTipRole,
+        )
+        self.lsfg_profile = QComboBox()
+        self.lsfg_profile.setEditable(True)
+        self.lsfg_profile.addItems(lsfg_profile_names())
+        self.lsfg_profile.setCurrentText(profile.lsfg_profile)
+        self.lsfg_multiplier = self._spin(profile.lsfg_multiplier, 20, automatic=False)
+        self.lsfg_multiplier.setMinimum(2)
+        self.lsfg_multiplier.setSuffix("×")
+        self.lsfg_flow_scale = self._spin(profile.lsfg_flow_scale, 100, automatic=False)
+        self.lsfg_flow_scale.setMinimum(25)
+        self.lsfg_flow_scale.setSuffix("%")
+        self.lsfg_performance = QCheckBox("Performance mode (lighter model)")
+        self.lsfg_performance.setChecked(profile.lsfg_performance_mode)
+        lsfg_form.addRow("Mode", self.lsfg_mode)
+        lsfg_form.addRow("Profile", self.lsfg_profile)
+        lsfg_form.addRow("Multiplier", self.lsfg_multiplier)
+        lsfg_form.addRow("Flow scale", self.lsfg_flow_scale)
+        lsfg_form.addRow("", self.lsfg_performance)
+        self.lsfg_mode.currentIndexChanged.connect(self._lsfg_mode_changed)
+        self.lsfg_mode.setCurrentIndex(
+            max(0, self.lsfg_mode.findData(profile.lsfg_mode))
+        )
+        self._lsfg_mode_changed()
+        if install is None or install.legacy:
+            for widget in (self.lsfg_mode, self.lsfg_profile):
+                widget.setEnabled(profile.lsfg_mode != "auto")
+        layout.addWidget(lsfg_group)
+        layout.addStretch()
+        return tab
+
+    def _lsfg_mode_changed(self, *_args) -> None:
+        mode = self.lsfg_mode.currentData()
+        self.lsfg_profile.setEnabled(mode == "profile")
+        for widget in (
+            self.lsfg_multiplier,
+            self.lsfg_flow_scale,
+            self.lsfg_performance,
+        ):
+            widget.setEnabled(mode == "custom")
+
     def values(self) -> dict[str, object]:
         return {
+            **{
+                field: checkbox.isChecked()
+                for field, checkbox in self.upscaler_checks.items()
+            },
+            "lsfg_mode": str(self.lsfg_mode.currentData()),
+            "lsfg_profile": self.lsfg_profile.currentText().strip(),
+            "lsfg_multiplier": self.lsfg_multiplier.value(),
+            "lsfg_flow_scale": self.lsfg_flow_scale.value(),
+            "lsfg_performance_mode": self.lsfg_performance.isChecked(),
             "prefer_discrete_gpu": self.gpu.currentData() == DISCRETE_GPU_CHOICE,
             "gpu_device": (
                 ""

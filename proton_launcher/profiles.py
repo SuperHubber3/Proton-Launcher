@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -15,6 +16,9 @@ from .models import LaunchProfile
 CONFIG_FORMAT = "proton-launcher"
 SCHEMA_VERSION = 1
 DEFAULT_PROFILE_ID = "default"
+LIBRARY_SORTS = ("name", "recent", "playtime")
+# Session records are deleted after 30 days; this comfortably covers them.
+COUNTED_SESSION_LIMIT = 1000
 
 
 def default_settings() -> dict[str, Any]:
@@ -26,6 +30,8 @@ def default_settings() -> dict[str, Any]:
         "wemod_launcher_path": "",
         "close_behavior": "ask",
         "auto_hide_after_launch": False,
+        "library_sort": "name",
+        "show_hidden_games": False,
     }
 
 
@@ -78,6 +84,30 @@ class ConfigValidationError(ValueError):
         self.issues = issues or []
 
 
+def _non_negative_number(value: Any) -> bool:
+    return (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0
+    )
+
+
+def _non_negative_integer(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+# Optional per-game library metadata: (key, default, validator).
+GAME_METADATA_FIELDS = (
+    ("playtime_seconds", 0, _non_negative_number),
+    ("last_played", 0, _non_negative_number),
+    ("launch_count", 0, _non_negative_integer),
+    ("favorite", False, lambda value: isinstance(value, bool)),
+    ("hidden", False, lambda value: isinstance(value, bool)),
+    ("save_backups", {}, lambda value: isinstance(value, dict)),
+)
+
+
 class ConfigValidator:
     """Validate the public configuration format and apply lossless repairs."""
 
@@ -94,6 +124,8 @@ class ConfigValidator:
         "environment_text",
         "overlay_app_id",
         "gpu_device",
+        "lsfg_mode",
+        "lsfg_profile",
         "wait_for_executable",
         "followup_mode",
         "followup_executable",
@@ -119,6 +151,15 @@ class ConfigValidator:
         "enable_gamescope",
         "enable_wayland",
         "prefer_discrete_gpu",
+        "dlss_upgrade",
+        "dlss_indicator",
+        "streamline_upgrade",
+        "fsr4_upgrade",
+        "fsr4_indicator",
+        "xess_upgrade",
+        "use_optiscaler",
+        "vulkan_reflex",
+        "lsfg_performance_mode",
         "enable_hdr",
         "force_nvapi",
         "disable_esync",
@@ -141,6 +182,8 @@ class ConfigValidator:
         "gamescope_refresh_rate",
         "gamescope_fps_limit",
         "gamescope_sharpness",
+        "lsfg_multiplier",
+        "lsfg_flow_scale",
     }
 
     @classmethod
@@ -243,6 +286,30 @@ class ConfigValidator:
                     "auto-hide setting must be true or false",
                 )
             )
+        if settings.get("library_sort") not in LIBRARY_SORTS:
+            settings["library_sort"] = "name"
+            changed = True
+            issues.append(
+                ValidationIssue(
+                    "$.settings.library_sort",
+                    "warning",
+                    "reset invalid library sort to name",
+                    True,
+                    "name",
+                )
+            )
+        if not isinstance(settings.get("show_hidden_games"), bool):
+            settings["show_hidden_games"] = False
+            changed = True
+            issues.append(
+                ValidationIssue(
+                    "$.settings.show_hidden_games",
+                    "warning",
+                    "reset invalid hidden-games setting",
+                    True,
+                    False,
+                )
+            )
         proton = settings.get("default_proton")
         if not isinstance(proton, dict):
             issues.append(
@@ -286,6 +353,21 @@ class ConfigValidator:
                     "",
                 )
             )
+        counted_sessions = data.get("counted_sessions", [])
+        if not isinstance(counted_sessions, list) or not all(
+            isinstance(item, str) for item in counted_sessions
+        ):
+            data["counted_sessions"] = []
+            changed = True
+            issues.append(
+                ValidationIssue(
+                    "$.counted_sessions",
+                    "warning",
+                    "reset invalid counted-session list",
+                    True,
+                    [],
+                )
+            )
         games = data.get("games")
         if games is None:
             games = {}
@@ -314,6 +396,19 @@ class ConfigValidator:
                         "prefix override must be text",
                     )
                 )
+            for key, default, valid in GAME_METADATA_FIELDS:
+                if key in game and not valid(game[key]):
+                    game[key] = deepcopy(default)
+                    changed = True
+                    issues.append(
+                        ValidationIssue(
+                            f"{game_path}.{key}",
+                            "warning",
+                            f"reset invalid {key.replace('_', ' ')}",
+                            True,
+                            default,
+                        )
+                    )
             profiles = game.get("profiles")
             if profiles is None:
                 profiles = {}
@@ -476,6 +571,7 @@ class ConfigValidator:
             "gamescope_window_mode": {"borderless", "fullscreen", "windowed"},
             "gamescope_scaler": {"auto", "integer", "fit", "fill", "stretch"},
             "gamescope_filter": {"linear", "nearest", "fsr", "nis", "pixel"},
+            "lsfg_mode": {"auto", "off", "profile", "custom"},
         }
         for key, allowed in allowed_values.items():
             if profile.get(key) not in allowed:
@@ -617,6 +713,29 @@ class ConfigStore:
         game["profiles"].pop(profile.id, None)
         game["last_profile_id"] = DEFAULT_PROFILE_ID
         self.save()
+
+    def record_playtime(
+        self, game_key: str, seconds: float, ended_at: float, session_id: str = ""
+    ) -> bool:
+        """Add a finished session; ``ended_at`` is a Unix timestamp.
+
+        A session ID already in ``counted_sessions`` is ignored, so a session
+        whose record could not be marked as counted is never added twice.
+        Returns whether the session was added.
+        """
+        counted = self.data.setdefault("counted_sessions", [])
+        if session_id:
+            if session_id in counted:
+                return False
+            counted.append(session_id)
+            del counted[:-COUNTED_SESSION_LIMIT]
+        game = self.game_data(game_key)
+        game["playtime_seconds"] = float(game.get("playtime_seconds", 0)) + max(
+            0.0, float(seconds)
+        )
+        game["launch_count"] = int(game.get("launch_count", 0)) + 1
+        game["last_played"] = max(float(game.get("last_played", 0)), float(ended_at))
+        return True
 
     def prefix_override(self, game_key: str) -> str:
         return str(self.game_data(game_key).get("prefix_override", ""))

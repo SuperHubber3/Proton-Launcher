@@ -11,18 +11,65 @@ from pathlib import Path
 from typing import Any
 
 from .process_watcher import find_matching_pids
-from .sessions import merge_record_fields
+from .sessions import merge_record_fields, process_start_ticks
 
 # Steam can spend minutes on shader compilation, prefix maintenance, or a
 # game's own launcher before the first prefix process appears.
 STEAM_LAUNCH_TIMEOUT = 300.0
 
 
+# How often a waiting follow-up checks that its game session still runs.
+PARENT_CHECK_INTERVAL = 2.0
+
+
 def _update_record(path: Path, phase: str) -> None:
+    _merge(path, {"phase": phase})
+
+
+def _merge(path: Path, fields: dict[str, Any]) -> None:
     try:
-        merge_record_fields(path, {"phase": phase})
+        merge_record_fields(path, fields)
     except (OSError, ValueError, TypeError):
         pass
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _parent_finished(record: Path) -> bool:
+    """True when this follow-up's linked game session has ended.
+
+    The manager cancels orphaned follow-ups only while its window runs; this
+    check lets the worker give up on its own after the window was closed.
+    """
+    parent_id = str(_read_json(record).get("parent_id", ""))
+    if not parent_id:
+        return False
+    parent = _read_json(record.with_name(f"{parent_id}.json"))
+    if not parent:
+        return True
+    if parent.get("phase") == "finished":
+        return True
+    if parent.get("backend") == "systemd" and parent.get("unit"):
+        try:
+            result = subprocess.run(
+                ["systemctl", "--user", "is-active", str(parent["unit"])],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return result.stdout.strip() not in {"active", "activating", "reloading"}
+    pid = int(parent.get("pid") or 0)
+    ticks = int(parent.get("start_ticks") or 0)
+    return bool(pid and ticks and process_start_ticks(pid) != ticks)
 
 
 def _redirect_log(path: Path) -> None:
@@ -32,6 +79,38 @@ def _redirect_log(path: Path) -> None:
     os.dup2(descriptor, 2)
     if descriptor > 2:
         os.close(descriptor)
+
+
+def _run_and_record_exit(spec: dict[str, Any], record: Path) -> int:
+    """Run the game as a child so its exit time can be recorded for playtime."""
+    program = str(spec["program"])
+    arguments = [str(item) for item in spec.get("arguments", [])]
+    environment = {str(key): str(value) for key, value in spec["environment"].items()}
+    print("$", " ".join([program, *arguments]), flush=True)
+    child = subprocess.Popen(
+        [program, *arguments],
+        cwd=str(spec["working_directory"]),
+        env=environment,
+    )
+
+    def forward(signum, _frame) -> None:
+        # systemd signals the whole control group already; the fallback
+        # backend signals the process group. Forwarding covers a direct kill.
+        try:
+            child.send_signal(signum)
+        except ProcessLookupError:
+            pass
+
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, forward)
+    while True:
+        try:
+            code = child.wait()
+            break
+        except InterruptedError:
+            continue
+    _merge(record, {"ended_at": time.time()})
+    return code
 
 
 def _exec(spec: dict[str, Any]) -> None:
@@ -52,18 +131,40 @@ def _wait_and_exec(payload: dict[str, Any], record: Path) -> None:
     baseline = {int(item) for item in watch.get("baseline", [])}
     location = str(prefix) if prefix is not None else "all host processes"
     print(f"Watching for {target} in {location}", flush=True)
+    next_parent_check = time.monotonic() + PARENT_CHECK_INTERVAL
     while True:
         launched = find_matching_pids(target, prefix, session_id=session_id) - baseline
         if launched:
             break
+        if time.monotonic() >= next_parent_check:
+            if _parent_finished(record):
+                print(
+                    f"The game session ended before {target} appeared; "
+                    "cancelling the follow-up",
+                    flush=True,
+                )
+                return
+            next_parent_check = time.monotonic() + PARENT_CHECK_INTERVAL
         time.sleep(0.25)
     delay = float(watch.get("delay_seconds", 0))
     print(
         f"Detected {target} (PID {min(launched)}); waiting {delay:g} seconds",
         flush=True,
     )
-    if delay:
-        time.sleep(delay)
+    deadline = time.monotonic() + delay
+    while True:
+        # Check before every wait and once more right before starting, so a game
+        # that exits during the delay cancels the follow-up.
+        if _parent_finished(record):
+            print(
+                "The game session ended before the follow-up started; " "cancelling it",
+                flush=True,
+            )
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(PARENT_CHECK_INTERVAL, remaining))
     _update_record(record, "running")
     _exec(payload["launch_spec"])
 
@@ -153,7 +254,11 @@ def run(spec_path: Path) -> int:
         return 0
     _update_record(record, "running")
     if payload.get("steam_managed"):
-        return _steam_managed(payload, record)
+        code = _steam_managed(payload, record)
+        _merge(record, {"ended_at": time.time()})
+        return code
+    if payload.get("track_exit"):
+        return _run_and_record_exit(payload["launch_spec"], record)
     _exec(payload["launch_spec"])
     return 0
 

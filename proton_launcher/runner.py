@@ -24,6 +24,12 @@ from .models import (
     LaunchProfile,
     LaunchSpec,
 )
+from .upscalers import (
+    UPSCALER_FIELDS,
+    apply_upscaler_environment,
+    detect_lsfg,
+    lsfg_environment,
+)
 from .util import expanded_path, unquote_path
 
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -70,6 +76,9 @@ def _runtime_environment(
     if profile.wine_debug.strip():
         environment["WINEDEBUG"] = profile.wine_debug.strip()
         applied.add("WINEDEBUG")
+    applied |= apply_upscaler_environment(
+        {field: getattr(profile, field) for field in UPSCALER_FIELDS}, environment
+    )
     return applied
 
 
@@ -87,13 +96,31 @@ def _selected_gpu(profile: LaunchProfile) -> tuple[GpuDevice, list[GpuDevice]] |
     return gpu, gpus
 
 
-def _apply_gpu_environment(
+def _apply_device_environment(
     profile: LaunchProfile, environment: dict[str, str]
 ) -> set[str]:
+    """Apply GPU selection and lsfg-vk settings, which also affect native games."""
+    values: dict[str, str] = {}
     selected = _selected_gpu(profile)
-    if selected is None:
-        return set()
-    values = gpu_environment(*selected)
+    if selected is not None:
+        values.update(gpu_environment(*selected))
+    if profile.lsfg_mode in {"profile", "custom"}:
+        install = detect_lsfg()
+        if install is None:
+            raise ValueError("lsfg-vk frame generation is enabled but not installed")
+        if install.legacy:
+            raise ValueError(
+                "lsfg-vk frame generation settings require lsfg-vk 2.0 or newer"
+            )
+    values.update(
+        lsfg_environment(
+            profile.lsfg_mode,
+            profile.lsfg_profile,
+            profile.lsfg_multiplier,
+            profile.lsfg_flow_scale,
+            profile.lsfg_performance_mode,
+        )
+    )
     environment.update(values)
     return set(values)
 
@@ -231,7 +258,7 @@ def _build_native_launch_spec(
 
     environment = process_environment()
     environment.update(parse_environment_text(profile.environment_text))
-    _apply_gpu_environment(profile, environment)
+    _apply_device_environment(profile, environment)
     if session_id:
         environment["PROTON_LAUNCHER_SESSION_ID"] = session_id
     _apply_overlay_environment(game, profile, environment)
@@ -435,7 +462,7 @@ def build_launch_spec(
         if name not in protected_environment:
             environment[name] = value
     game_only_environment = _runtime_environment(profile, environment)
-    game_only_environment |= _apply_gpu_environment(profile, environment)
+    game_only_environment |= _apply_device_environment(profile, environment)
     if profile.apply_online_fix:
         environment["WINEDLLOVERRIDES"] = DEFAULT_NON_STEAM_WINEDLLOVERRIDES
     environment["STEAM_COMPAT_DATA_PATH"] = str(prefix_path)

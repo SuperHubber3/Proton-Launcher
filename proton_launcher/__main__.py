@@ -6,6 +6,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from copy import deepcopy
 from pathlib import Path
 
@@ -15,6 +16,9 @@ from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox
 
 from .profiles import ConfigStore, ConfigValidationError, ConfigValidator
 from .ui import MainWindow
+
+# How long a second invocation waits for a starting instance to answer.
+STARTUP_WAIT_SECONDS = 30.0
 
 
 def _recover_store(app: QApplication) -> ConfigStore | None:
@@ -152,10 +156,78 @@ def _interactive_repair(error: ConfigValidationError) -> None:
             os.unlink(temporary)
 
 
-def main() -> int:
+def _list_games() -> int:
+    from .cli import short_reference
+    from .steam import discover_games
+
+    try:
+        store = ConfigStore(read_only=True)
+    except ConfigValidationError as error:
+        print(f"Configuration error: {error}", file=sys.stderr)
+        return 1
+    settings = store.settings
+    games, _issues = discover_games(
+        settings["custom_steam_roots"], settings["custom_libraries"]
+    )
+    for game in sorted(games, key=lambda item: item.name.casefold()):
+        print(f"{short_reference(game, games)}\t{game.name}")
+        for profile in (
+            store.profiles(game.key) if game.key in store.data["games"] else []
+        ):
+            print(f"    profile {profile.id}\t{profile.name}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    from .cli import build_parser
+    from .instance import InstanceLock, InstanceServer, forward_request
+
+    arguments = sys.argv[1:] if argv is None else argv
+    parser = build_parser()
+    # Qt consumes its own options (for example -platform) from sys.argv.
+    options, _unknown = parser.parse_known_args(arguments)
+    if options.list:
+        return _list_games()
+    if options.profile and not options.launch:
+        parser.error("--profile requires --launch")
+
     app = QApplication(sys.argv)
     app.setApplicationName("Proton Launcher")
     app.setQuitOnLastWindowClosed(False)
+    request = {
+        "launch": options.launch or "",
+        "profile": options.profile,
+        "show": not options.launch and not options.hidden,
+    }
+    lock = InstanceLock()
+    if not lock.acquire():
+        # Another instance owns the name; it may still be starting up.
+        deadline = time.monotonic() + STARTUP_WAIT_SECONDS
+        reply = forward_request(request)
+        while reply is None and time.monotonic() < deadline:
+            time.sleep(0.2)
+            reply = forward_request(request)
+        if reply is None:
+            print(
+                "Another Proton Launcher is running but did not answer",
+                file=sys.stderr,
+            )
+            return 1
+        message = str(reply.get("message", ""))
+        if not reply.get("ok", False):
+            print(
+                message or "The running Proton Launcher rejected the request",
+                file=sys.stderr,
+            )
+            return 1
+        if message and options.launch:
+            print(message)
+        return 0
+
+    # Listen before the slow startup so later invocations wait for this one
+    # instead of starting a second window; requests queue until it is ready.
+    server = InstanceServer(app)
+    server.listen()
     store = _recover_store(app)
     if store is None:
         return 1
@@ -164,7 +236,18 @@ def main() -> int:
     except Exception as exc:
         QMessageBox.critical(None, "Proton Launcher could not start", str(exc))
         return 1
-    window.show()
+    if options.launch:
+        ok, message = window.launch_from_request(options.launch, options.profile)
+        server.set_handler(window.handle_instance_request)
+        if ok and not options.hidden:
+            window.exit_after_request_sessions()
+        elif not ok:
+            print(message, file=sys.stderr)
+            window.show()
+    else:
+        server.set_handler(window.handle_instance_request)
+        if not (options.hidden and window.tray.isVisible()):
+            window.show()
     return app.exec()
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -28,7 +29,7 @@ from proton_launcher.models import (
 from proton_launcher.profiles import ConfigStore  # noqa: E402
 from proton_launcher.protondb import protondb_app_id  # noqa: E402
 from proton_launcher.runtime_options_dialog import RuntimeOptionsDialog  # noqa: E402
-from proton_launcher.sessions import SessionRecord  # noqa: E402
+from proton_launcher.sessions import SessionKind, SessionRecord  # noqa: E402
 from proton_launcher.ui import MainWindow  # noqa: E402
 
 
@@ -291,6 +292,225 @@ class UiTests(unittest.TestCase):
         self.assertTrue(self.window.wayland_checkbox.isEnabled())
         self.assertTrue(self.window.gamescope_checkbox.isChecked())
         self.assertTrue(self.window.gamescope_checkbox.isEnabled())
+
+    def _add_second_game(self):
+        first = self.window.games[0]
+        second = GameEntry(
+            GameSource.SHORTCUT, 7, "Another", first.steam_root, first.library_root
+        )
+        self.window.games.append(second)
+        self.window._populate_game_combo(first.key)
+        return first, second
+
+    def test_favourites_sort_first_and_hidden_games_drop_out(self):
+        first, second = self._add_second_game()
+        keys = lambda: [  # noqa: E731
+            self.window.game_combo.itemData(index)
+            for index in range(self.window.game_combo.count())
+        ]
+        self.assertEqual(keys(), [second.key, first.key])
+        self.window.favorite_button.setChecked(True)
+        self.assertEqual(keys(), [first.key, second.key])
+        self.assertTrue(self.window.store.game_data(first.key)["favorite"])
+        self.assertIn("★", self.window.game_combo.itemText(0))
+
+        self.window.game_combo.setCurrentIndex(1)
+        self.window.hide_game_action.setChecked(True)
+        # The selected game stays listed until the user moves away from it.
+        self.assertIn(second.key, keys())
+        self.window._populate_game_combo(first.key)
+        self.assertEqual(keys(), [first.key])
+        self.assertIn("1 hidden", self.window.game_count_label.text())
+        self.window.show_hidden_action.setChecked(True)
+        self.assertEqual(keys(), [first.key, second.key])
+
+    def test_recently_played_sort_and_playtime_label(self):
+        first, second = self._add_second_game()
+        self.window.store.record_playtime(second.key, 3 * 3600 + 120, time.time())
+        self.window._set_library_sort("recent")
+        self.assertEqual(self.window.game_combo.itemData(0), second.key)
+        self.window.game_combo.setCurrentIndex(0)
+        self.assertIn("Played 3 h 2 min", self.window.playtime_label.text())
+        self.assertIn("today", self.window.playtime_label.text())
+
+    def test_finished_sessions_add_playtime(self):
+        game = self.window.current_game()
+        record = SessionRecord(
+            "s",
+            "primary",
+            game.key,
+            game.name,
+            "/tmp",
+            "process-group",
+            started_at=1000.0,
+            ended_at=1600.0,
+        )
+        with (
+            patch.object(self.window.sessions, "take_finished", return_value=[record]),
+            patch.object(self.window.sessions, "mark_playtime_counted") as mark,
+        ):
+            self.window._record_finished_sessions()
+        self.assertEqual(
+            self.window.store.game_data(game.key)["playtime_seconds"], 600.0
+        )
+        mark.assert_called_once_with(record)
+        self.assertIn("Played 10 min", self.window.playtime_label.text())
+
+    def test_instance_request_for_unknown_game_replies_without_a_dialog(self):
+        replies = []
+        with patch.object(QMessageBox, "warning") as warning:
+            self.window.handle_instance_request(
+                {"launch": "No Such Game"}, replies.append
+            )
+        warning.assert_not_called()
+        self.assertEqual(replies[0]["ok"], False)
+        self.assertIn("No detected game", replies[0]["message"])
+
+    def test_instance_request_launches_the_selected_profile(self):
+        replies = []
+        with patch.object(self.window, "launch", return_value=True) as launch:
+            self.window.handle_instance_request(
+                {"launch": "shortcut:42", "profile": "Default"}, replies.append
+            )
+            self.assertTrue(replies[0]["ok"])
+            self.app.processEvents()
+        launch.assert_called_once()
+
+    def test_upscaling_tab_follows_proton_support(self):
+        proton = self.tmp / "ge-proton"
+        proton.write_text('self.check_environment("PROTON_DLSS_UPGRADE", "dlss")\n')
+        profile = LaunchProfile("t", "T", "shortcut:42", fsr4_upgrade=True)
+        dialog = RuntimeOptionsDialog(profile, gpus=[], proton_path=str(proton))
+        self.assertTrue(dialog.upscaler_checks["dlss_upgrade"].isEnabled())
+        fsr4 = dialog.upscaler_checks["fsr4_upgrade"]
+        self.assertFalse(fsr4.isEnabled())
+        # An unsupported option keeps its saved value instead of being cleared.
+        self.assertTrue(dialog.values()["fsr4_upgrade"])
+        dialog.upscaler_checks["dlss_upgrade"].setChecked(True)
+        dialog.lsfg_mode.setCurrentIndex(dialog.lsfg_mode.findData("custom"))
+        self.assertTrue(dialog.lsfg_multiplier.isEnabled())
+        values = dialog.values()
+        self.assertTrue(values["dlss_upgrade"])
+        self.assertEqual(values["lsfg_mode"], "custom")
+        dialog.close()
+
+    def test_failed_save_backup_can_cancel_the_launch(self):
+        game = self.window.current_game()
+        self.window.store.game_data(game.key)["save_backups"] = {
+            "paths": ["%APPDATA%\\Example"],
+            "backup_before_launch": True,
+            "keep": 5,
+        }
+        with (
+            patch(
+                "proton_launcher.ui.backup_before_launch",
+                side_effect=ValueError("disk full"),
+            ),
+            patch.object(QMessageBox, "warning", return_value=QMessageBox.Cancel),
+            patch.object(self.window.sessions, "start") as start,
+        ):
+            self.assertFalse(self.window.launch())
+        start.assert_not_called()
+
+    def test_save_backup_runs_before_launch_when_enabled(self):
+        game = self.window.current_game()
+        self.window.store.game_data(game.key)["save_backups"] = {
+            "paths": ["%APPDATA%\\Example"],
+            "backup_before_launch": True,
+            "keep": 5,
+        }
+        calls = []
+        with (
+            patch(
+                "proton_launcher.ui.backup_before_launch",
+                side_effect=lambda *args: calls.append(args),
+            ),
+            patch.object(self.window.sessions, "start") as start,
+            patch.object(self.window, "_refresh_sessions"),
+        ):
+            start.return_value = SessionRecord(
+                "r", "primary", game.key, game.name, "/tmp", "process-group"
+            )
+            self.assertTrue(self.window.launch())
+        self.assertEqual(calls[0][0], game.key)
+        self.assertEqual(calls[0][1]["paths"], ["%APPDATA%\\Example"])
+
+    def test_forwarded_launch_failure_is_reported_without_a_modal_dialog(self):
+        replies = []
+        with (
+            patch(
+                "proton_launcher.ui.build_launch_spec",
+                side_effect=ValueError("Proton launcher does not exist"),
+            ),
+            patch.object(QMessageBox, "warning") as warning,
+            patch.object(QMessageBox, "open"),
+        ):
+            self.window.handle_instance_request(
+                {"launch": "shortcut:42"}, replies.append
+            )
+            warning.assert_not_called()
+        self.assertEqual(
+            replies, [{"ok": False, "message": "Proton launcher does not exist"}]
+        )
+
+    def test_hidden_game_can_still_be_launched_by_request(self):
+        first, second = self._add_second_game()
+        self.window.game_combo.setCurrentIndex(
+            self.window.game_combo.findData(second.key)
+        )
+        self.window.hide_game_action.setChecked(True)
+        self.window.game_combo.setCurrentIndex(
+            self.window.game_combo.findData(first.key)
+        )
+        self.window._populate_game_combo(first.key)
+        self.assertEqual(self.window.game_combo.findData(second.key), -1)
+        with patch.object(self.window, "launch", return_value=True):
+            ok, message = self.window.launch_from_request("shortcut:7")
+        self.assertTrue(ok, message)
+        self.assertEqual(self.window.current_game().key, second.key)
+
+    def test_stale_poll_results_are_ignored(self):
+        stale = self.window.sessions.revision
+        game = self.window.current_game()
+        with patch.object(self.window.sessions, "_start") as start:
+            start.return_value = SessionRecord(
+                "r", "primary", game.key, game.name, "/tmp", "process-group"
+            )
+            self.window.sessions.start(SessionKind.PRIMARY, None, "", "", Path())
+        with patch.object(self.window, "_apply_sessions") as apply:
+            self.window._sessions_polled(stale, [])
+            apply.assert_not_called()
+            self.window._sessions_polled(self.window.sessions.revision, [])
+            apply.assert_called_once_with([])
+
+    def test_playtime_save_failure_is_retried_without_double_counting(self):
+        game = self.window.current_game()
+        record = SessionRecord(
+            "s1",
+            "primary",
+            game.key,
+            game.name,
+            "/tmp",
+            "process-group",
+            started_at=1000.0,
+            ended_at=1300.0,
+        )
+        with (
+            patch.object(
+                self.window.sessions, "take_finished", side_effect=[[record], []]
+            ),
+            patch.object(self.window.sessions, "mark_playtime_counted") as mark,
+            patch.object(
+                self.window.store, "save", side_effect=[OSError("full"), None]
+            ),
+        ):
+            self.window._record_finished_sessions()
+            mark.assert_not_called()
+            self.window._record_finished_sessions()
+            mark.assert_called_once_with(record)
+        self.assertEqual(
+            self.window.store.game_data(game.key)["playtime_seconds"], 300.0
+        )
 
     def test_runtime_dialog_selects_gpu(self):
         from proton_launcher.gpus import GpuDevice

@@ -11,7 +11,13 @@ from .models import DiscoveryIssue, GameEntry, GameSource, SteamLaunchOption
 from .util import expanded_path, unquote_path
 from .vdf_edit import atomic_write, replace_scalar_values
 
-DEFAULT_STEAM_ROOTS = ("~/.local/share/Steam", "~/.steam/steam")
+DEFAULT_STEAM_ROOTS = (
+    "~/.local/share/Steam",
+    "~/.steam/steam",
+    # Flatpak and Snap clients keep their data inside the sandbox home.
+    "~/.var/app/com.valvesoftware.Steam/data/Steam",
+    "~/snap/steam/common/.steam/root",
+)
 
 
 def _text_vdf(path: Path) -> dict[str, Any]:

@@ -221,8 +221,48 @@ def _serialize_vdf(document: dict[str, Any]) -> bytes:
     return text.encode("utf-8")
 
 
-def default_pid_file() -> Path:
-    return Path.home() / ".steam" / "steam.pid"
+FLATPAK_STEAM_HOME = Path(".var") / "app" / "com.valvesoftware.Steam"
+SNAP_STEAM_HOME = Path("snap") / "steam" / "common"
+
+
+def steam_sandbox(steam_root: Path | None, home: Path | None = None) -> str:
+    """Classify a Steam installation as ``native``, ``flatpak`` or ``snap``."""
+    if steam_root is None:
+        return "native"
+    home = home or Path.home()
+    try:
+        root = steam_root.expanduser().resolve(strict=False)
+    except OSError:
+        root = steam_root
+    for kind, relative in (("flatpak", FLATPAK_STEAM_HOME), ("snap", SNAP_STEAM_HOME)):
+        sandbox = (home / relative).resolve(strict=False)
+        if root == sandbox or root.is_relative_to(sandbox):
+            return kind
+    return "native"
+
+
+def default_pid_file(steam_root: Path | None = None) -> Path:
+    home = Path.home()
+    sandbox = steam_sandbox(steam_root, home)
+    if sandbox == "flatpak":
+        return home / FLATPAK_STEAM_HOME / ".steam" / "steam.pid"
+    if sandbox == "snap":
+        return home / SNAP_STEAM_HOME / ".steam" / "steam.pid"
+    return home / ".steam" / "steam.pid"
+
+
+def _process_sandbox(process: Path) -> str:
+    try:
+        cgroup = (process / "cgroup").read_text(errors="replace")
+    except OSError:
+        cgroup = ""
+    if "flatpak-com.valvesoftware.Steam" in cgroup:
+        return "flatpak"
+    if "snap.steam." in cgroup:
+        return "snap"
+    if (process / "root" / ".flatpak-info").exists():
+        return "flatpak"
+    return "native"
 
 
 def _is_steam_process(process: Path, steam_root: Path | None) -> bool:
@@ -239,9 +279,13 @@ def _is_steam_process(process: Path, steam_root: Path | None) -> bool:
     if comm != "steam":
         return False
     if steam_root is not None:
-        # A sandboxed (Flatpak/Snap) client is also named "steam" but runs
-        # from outside the selected installation; only exclude it when the
-        # executable is actually readable.
+        wanted = steam_sandbox(steam_root)
+        actual = _process_sandbox(process)
+        if actual != wanted:
+            return False
+        if actual != "native":
+            # Sandboxed executables report paths from inside the sandbox.
+            return True
         try:
             executable = (process / "exe").readlink().resolve()
         except OSError:
@@ -257,11 +301,12 @@ def steam_is_running(
 ) -> bool:
     """Report whether the selected Steam installation has a live client.
 
-    The native client records its PID in ~/.steam/steam.pid; that file is
-    authoritative when present. Without it, fall back to scanning the process
+    Each client records its PID in its sandbox's ~/.steam/steam.pid; that file
+    is authoritative when present. Flatpak and Snap clients are told apart from
+    a native one by their cgroup. Without it, fall back to scanning the process
     list for this user's live "steam" processes.
     """
-    pid_file = pid_file or default_pid_file()
+    pid_file = pid_file or default_pid_file(steam_root)
     try:
         pid = int(pid_file.read_text().strip())
     except (OSError, ValueError):

@@ -23,6 +23,7 @@ class SessionKind(str, Enum):
     PRIMARY = "primary"
     FOLLOWUP = "followup"
     WEMOD = "wemod"
+    TOOL = "tool"
 
 
 @dataclass(slots=True)
@@ -39,6 +40,9 @@ class SessionRecord:
     phase: str = "starting"
     log_path: str = ""
     parent_id: str = ""
+    started_at: float = 0.0
+    ended_at: float = 0.0
+    playtime_counted: bool = False
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> SessionRecord:
@@ -111,6 +115,13 @@ class SessionManager:
             directory.mkdir(parents=True, exist_ok=True)
         self._children: dict[str, subprocess.Popen] = {}
         self._finished_records: set[Path] = set()
+        # Polling runs on a worker thread while the GUI thread starts and stops
+        # sessions; every method touching the shared state takes this lock.
+        self._lock = threading.RLock()
+        self._newly_finished: list[SessionRecord] = []
+        # Incremented by every start and stop so a poll snapshot taken earlier
+        # can be recognized as stale.
+        self.revision = 0
         self.systemd_available = self._detect_systemd()
         self.cleanup_old_records()
 
@@ -136,7 +147,12 @@ class SessionManager:
         except (OSError, subprocess.TimeoutExpired):
             return False
 
-    def start(
+    def start(self, *args, **kwargs) -> SessionRecord:
+        with self._lock:
+            self.revision += 1
+            return self._start(*args, **kwargs)
+
+    def _start(
         self,
         kind: SessionKind,
         spec: LaunchSpec,
@@ -167,6 +183,7 @@ class SessionManager:
             unit=unit if self.systemd_available else "",
             log_path=str(log_path),
             phase="waiting" if watch_target else "starting",
+            started_at=time.time(),
         )
         record_path = self._record_path(session_id)
         self._write_record(record)
@@ -192,6 +209,10 @@ class SessionManager:
             ),
             "steam_managed": steam_managed,
             "prefix": str(prefix),
+            # Primary sessions wait for the game instead of exec'ing it so the
+            # worker can record when it ended, for playtime.
+            "track_exit": kind == SessionKind.PRIMARY,
+            "records_dir": str(self.records_dir),
         }
         spec_path = self.runtime_dir / f"{session_id}.json"
         self._private_json(spec_path, payload)
@@ -258,6 +279,36 @@ class SessionManager:
     )
 
     def active(self) -> list[SessionRecord]:
+        with self._lock:
+            return self._active()
+
+    def take_finished(self) -> list[SessionRecord]:
+        """Primary sessions that ended and have not been counted for playtime."""
+        with self._lock:
+            finished, self._newly_finished = self._newly_finished, []
+            return finished
+
+    def mark_playtime_counted(self, record: SessionRecord) -> None:
+        record.playtime_counted = True
+        try:
+            merge_record_fields(
+                self._record_path(record.id), {"playtime_counted": True}
+            )
+        except OSError:
+            pass
+
+    def _queue_finished(self, record: SessionRecord) -> None:
+        if record.kind == SessionKind.PRIMARY.value and not record.playtime_counted:
+            if not record.ended_at:
+                # The worker records the exit time; older records and killed
+                # workers fall back to the last log write.
+                try:
+                    record.ended_at = Path(record.log_path).stat().st_mtime
+                except OSError:
+                    record.ended_at = time.time()
+            self._newly_finished.append(record)
+
+    def _active(self) -> list[SessionRecord]:
         pending: list[tuple[Path, SessionRecord]] = []
         for path in self.records_dir.glob("*.json"):
             if path in self._finished_records:
@@ -268,6 +319,7 @@ class SessionManager:
                 continue
             if record.phase == "finished":
                 self._finished_records.add(path)
+                self._queue_finished(record)
                 continue
             pending.append((path, record))
         # One batched systemctl query per poll; per-record calls block the UI
@@ -289,8 +341,14 @@ class SessionManager:
                 result.append(record)
             else:
                 record.phase = "finished"
-                self._write_record(record)
+                # Merge so a concurrent ended_at write from the worker survives.
+                merge_record_fields(path, {"phase": "finished"})
+                try:
+                    record = SessionRecord.from_dict(json.loads(path.read_text()))
+                except (OSError, ValueError, TypeError):
+                    pass
                 self._finished_records.add(path)
+                self._queue_finished(record)
         self._cancel_orphaned_followups(result)
         return sorted(result, key=lambda item: item.id)
 
@@ -347,6 +405,10 @@ class SessionManager:
         return states
 
     def is_active(self, record: SessionRecord) -> bool:
+        with self._lock:
+            return self._is_active(record)
+
+    def _is_active(self, record: SessionRecord) -> bool:
         if record.backend == "systemd" and record.unit:
             states = self._unit_states([record.unit])
             return states.get(record.unit, "") in self.ACTIVE_UNIT_STATES
@@ -366,11 +428,16 @@ class SessionManager:
         )
 
     def stop(self, record: SessionRecord) -> None:
+        with self._lock:
+            self.revision += 1
+            self._stop(record)
+
+    def _stop(self, record: SessionRecord) -> None:
         child = self._children.get(record.id)
         if child is not None and child.poll() is not None:
             self._children.pop(record.id, None)
             record.phase = "finished"
-            self._write_record(record)
+            merge_record_fields(self._record_path(record.id), {"phase": "finished"})
             return
         if record.backend == "systemd" and record.unit:
             try:
@@ -439,7 +506,12 @@ class SessionManager:
             try:
                 record = SessionRecord.from_dict(json.loads(path.read_text()))
                 if path.stat().st_mtime >= cutoff:
-                    if record.phase == "finished":
+                    # Uncounted game sessions stay visible to active() so their
+                    # playtime is recorded by this run.
+                    if record.phase == "finished" and (
+                        record.playtime_counted
+                        or record.kind != SessionKind.PRIMARY.value
+                    ):
                         self._finished_records.add(path)
                     continue
                 if record.phase != "finished" and self.is_active(record):

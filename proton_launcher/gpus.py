@@ -138,10 +138,21 @@ def find_gpu(slot: str, gpus: list[GpuDevice]) -> GpuDevice | None:
     return next((gpu for gpu in gpus if gpu.slot == wanted), None)
 
 
+def nvidia_selectable(gpu: GpuDevice, gpus: list[GpuDevice]) -> bool:
+    """PRIME offload can only target "the" NVIDIA GPU, not one of several."""
+    return sum(1 for other in gpus if other.driver == "nvidia") <= 1
+
+
 def gpu_environment(gpu: GpuDevice, gpus: list[GpuDevice]) -> dict[str, str]:
     """Environment that makes OpenGL and Vulkan programs render on ``gpu``."""
     environment: dict[str, str] = {}
     pattern = VULKAN_DRIVER_PATTERNS.get(gpu.driver)
+    if gpu.driver == "nvidia" and not nvidia_selectable(gpu, gpus):
+        raise ValueError(
+            f"{gpu.name} cannot be chosen: with several NVIDIA GPUs, the NVIDIA "
+            "driver offers no variable that selects one of them. Use System "
+            "default or the NVIDIA settings instead"
+        )
     if gpu.driver == "nvidia":
         environment["__GLX_VENDOR_LIBRARY_NAME"] = "nvidia"
         environment["__VK_LAYER_NV_optimus"] = "NVIDIA_only"
