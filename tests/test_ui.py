@@ -292,6 +292,35 @@ class UiTests(unittest.TestCase):
         self.assertTrue(self.window.gamescope_checkbox.isChecked())
         self.assertTrue(self.window.gamescope_checkbox.isEnabled())
 
+    def test_runtime_dialog_selects_gpu(self):
+        from proton_launcher.gpus import GpuDevice
+
+        gpus = [
+            GpuDevice("0000:66:00.0", "1002", "15bf", "amdgpu", "AMD Phoenix1", True),
+            GpuDevice("0000:01:00.0", "10de", "2860", "nvidia", "NVIDIA RTX"),
+        ]
+        profile = LaunchProfile("test", "Test", "shortcut:42")
+        dialog = RuntimeOptionsDialog(profile, gpus=gpus)
+        self.assertEqual(dialog.gpu.currentData(), "")
+        dialog.gpu.setCurrentIndex(dialog.gpu.findData("0000:01:00.0"))
+        values = dialog.values()
+        self.assertEqual(values["gpu_device"], "0000:01:00.0")
+        self.assertFalse(values["prefer_discrete_gpu"])
+        dialog.close()
+
+        profile.prefer_discrete_gpu = True
+        dialog = RuntimeOptionsDialog(profile, gpus=gpus)
+        values = dialog.values()
+        self.assertTrue(values["prefer_discrete_gpu"])
+        self.assertEqual(values["gpu_device"], "")
+        dialog.close()
+
+        profile.gpu_device = "0000:09:00.0"
+        dialog = RuntimeOptionsDialog(profile, gpus=gpus)
+        self.assertIn("Missing GPU", dialog.gpu.currentText())
+        self.assertEqual(dialog.values()["gpu_device"], "0000:09:00.0")
+        dialog.close()
+
     def test_runtime_dialog_ignores_unknown_and_quick_toggle_values(self):
         dialog = MagicMock()
         dialog.exec.return_value = QDialog.Accepted
@@ -426,6 +455,67 @@ class UiTests(unittest.TestCase):
         self.assertEqual(
             self.window.launch_option_combo.currentText(), "Custom executable"
         )
+
+    def test_unavailable_steam_launch_options_are_visible_but_disabled(self):
+        old_game = self.window.current_game()
+        game = GameEntry(
+            GameSource.STEAM,
+            42,
+            "Example",
+            old_game.steam_root,
+            old_game.library_root,
+            launch_options=(
+                SteamLaunchOption(
+                    "CN server", "/games/CN.exe", launch_index=0, available=False
+                ),
+                SteamLaunchOption("INT server", "/games/INT.exe", launch_index=1),
+            ),
+        )
+        self.window.games = [game]
+        self.window.game_combo.clear()
+        self.window.game_combo.addItem(game.label, game.key)
+        self.window.current_profile.game_key = game.key
+        self.window.current_profile.executable = "/games/INT.exe"
+        self.window.load_profile(self.window.current_profile)
+
+        self.assertFalse(self.window.launch_option_combo.isHidden())
+        self.assertEqual(
+            self.window.launch_option_combo.itemText(0), "CN server (unavailable)"
+        )
+        self.assertFalse(self.window.launch_option_combo.model().item(0).isEnabled())
+        self.assertTrue(self.window.launch_option_combo.model().item(1).isEnabled())
+        self.assertEqual(self.window.launch_option_combo.currentText(), "INT server")
+
+    def test_native_only_steam_game_defaults_to_no_proton(self):
+        old_game = self.window.current_game()
+        executable = self.tmp / "Library" / "steamapps" / "common" / "CS2" / "cs2.sh"
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        executable.touch(mode=0o755)
+        game = GameEntry(
+            GameSource.STEAM,
+            730,
+            "Counter-Strike 2",
+            old_game.steam_root,
+            old_game.library_root,
+            default_executable=str(executable),
+            launch_options=(
+                SteamLaunchOption(
+                    "Play Counter-Strike 2",
+                    str(executable),
+                    launch_index=0,
+                    platform="linux",
+                ),
+            ),
+            default_uses_native_runtime=True,
+        )
+        self.window.games = [game]
+        self.window.game_combo.clear()
+        self.window.game_combo.addItem(game.label, game.key)
+        self.window.game_changed()
+
+        self.assertTrue(self.window.current_profile.use_native_runtime)
+        self.assertEqual(self.window.exe_edit.text(), str(executable))
+        self.assertEqual(self.window.proton_combo.currentData(), "__native__")
 
     def test_protondb_button_shows_rating_and_opens_game_page(self):
         old_game = self.window.current_game()

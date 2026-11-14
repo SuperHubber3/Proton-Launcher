@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import shutil
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -18,12 +19,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .gpus import GpuDevice, detect_gpus
 from .models import LaunchProfile
+
+DISCRETE_GPU_CHOICE = "switcheroo"
 
 
 class RuntimeOptionsDialog(QDialog):
-    def __init__(self, profile: LaunchProfile, parent=None):
+    def __init__(
+        self,
+        profile: LaunchProfile,
+        parent=None,
+        gpus: list[GpuDevice] | None = None,
+    ):
         super().__init__(parent)
+        self.gpus = detect_gpus() if gpus is None else gpus
         self.setWindowTitle("Launch options")
         self.resize(600, 520)
 
@@ -61,8 +71,7 @@ class RuntimeOptionsDialog(QDialog):
     def _general_tab(self, profile: LaunchProfile) -> QWidget:
         tab = QWidget()
         form = QFormLayout(tab)
-        self.discrete_gpu = QCheckBox("Prefer the discrete GPU")
-        self.discrete_gpu.setChecked(profile.prefer_discrete_gpu)
+        self.gpu = self._gpu_combo(profile)
         self.hdr = QCheckBox("Enable HDR (also enables native Wayland)")
         self.hdr.setChecked(profile.enable_hdr)
         self.force_nvapi = QCheckBox("Force NVAPI")
@@ -99,13 +108,54 @@ class RuntimeOptionsDialog(QDialog):
             ):
                 widget.setEnabled(False)
                 widget.setToolTip(unavailable)
-        form.addRow("GPU", self.discrete_gpu)
+        form.addRow("GPU", self.gpu)
         form.addRow("HDR", self.hdr)
         form.addRow("NVIDIA", self.force_nvapi)
         form.addRow("Mouse", self.raw_input)
         form.addRow("Controller", self.sdl_input)
         form.addRow("DXVK HUD", self.dxvk_hud)
         return tab
+
+    def _gpu_combo(self, profile: LaunchProfile) -> QComboBox:
+        combo = QComboBox()
+        combo.addItem("System default", "")
+        combo.setItemData(
+            0, "Let the system and graphics drivers choose", Qt.ToolTipRole
+        )
+        combo.addItem("Discrete GPU (switcheroo-control)", DISCRETE_GPU_CHOICE)
+        combo.setItemData(
+            1,
+            "Run through switcherooctl, which picks the first discrete GPU",
+            Qt.ToolTipRole,
+        )
+        if not shutil.which("switcherooctl"):
+            item = combo.model().item(1)
+            if item is not None and not profile.prefer_discrete_gpu:
+                item.setEnabled(False)
+            combo.setItemData(1, "switcherooctl is not installed", Qt.ToolTipRole)
+        for gpu in self.gpus:
+            combo.addItem(gpu.label, gpu.slot)
+            combo.setItemData(
+                combo.count() - 1,
+                f"PCI {gpu.slot} · {gpu.vendor_id}:{gpu.device_id} · {gpu.driver}",
+                Qt.ToolTipRole,
+            )
+        selected = profile.gpu_device.strip().lower()
+        if selected:
+            index = combo.findData(selected)
+            if index < 0:
+                combo.addItem(f"Missing GPU ({selected})", selected)
+                index = combo.count() - 1
+                combo.setItemData(
+                    index,
+                    "This GPU is not detected; launches fail until you choose "
+                    "another GPU",
+                    Qt.ToolTipRole,
+                )
+            combo.setCurrentIndex(index)
+        elif profile.prefer_discrete_gpu:
+            combo.setCurrentIndex(1)
+        return combo
 
     def _gamescope_tab(self, profile: LaunchProfile) -> QWidget:
         tab = QWidget()
@@ -202,7 +252,12 @@ class RuntimeOptionsDialog(QDialog):
 
     def values(self) -> dict[str, object]:
         return {
-            "prefer_discrete_gpu": self.discrete_gpu.isChecked(),
+            "prefer_discrete_gpu": self.gpu.currentData() == DISCRETE_GPU_CHOICE,
+            "gpu_device": (
+                ""
+                if self.gpu.currentData() == DISCRETE_GPU_CHOICE
+                else str(self.gpu.currentData())
+            ),
             "enable_hdr": self.hdr.isChecked(),
             "force_nvapi": self.force_nvapi.isChecked(),
             "enable_wayland_raw_input": self.raw_input.isChecked(),

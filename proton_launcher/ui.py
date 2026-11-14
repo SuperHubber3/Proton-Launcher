@@ -88,6 +88,7 @@ from .wemod_bridge import reset_wemod_prefix
 APP_ICON = Path(__file__).resolve().parent.parent / "assets" / "proton-launcher.svg"
 RUNTIME_OPTION_FIELDS = (
     "prefer_discrete_gpu",
+    "gpu_device",
     "enable_hdr",
     "force_nvapi",
     "enable_wayland_raw_input",
@@ -1008,6 +1009,8 @@ class MainWindow(QMainWindow):
             overlay_app_id=(
                 "480" if game.source.value == "shortcut" else str(game.app_id)
             ),
+            use_default_proton=not game.default_uses_native_runtime,
+            use_native_runtime=game.default_uses_native_runtime,
         )
         if game.source.value == "shortcut":
             existing = self.store.data["games"].get(game.key, {})
@@ -1144,11 +1147,19 @@ class MainWindow(QMainWindow):
         self.launch_option_combo.blockSignals(True)
         self.launch_option_combo.clear()
         for index, option in enumerate(options):
-            self.launch_option_combo.addItem(option.label, index)
+            label = (
+                option.label if option.available else f"{option.label} (unavailable)"
+            )
+            self.launch_option_combo.addItem(label, index)
             tooltip = "\n".join(
                 value for value in (option.executable, option.arguments) if value
             )
+            if not option.available:
+                tooltip = f"Executable not found\n{tooltip}"
             self.launch_option_combo.setItemData(index, tooltip, Qt.ToolTipRole)
+            item = self.launch_option_combo.model().item(index)
+            if item is not None:
+                item.setEnabled(option.available)
         if options:
             self.launch_option_combo.addItem("Custom executable", None)
         visible = len(options) > 1
@@ -1161,11 +1172,15 @@ class MainWindow(QMainWindow):
             profile.working_directory,
         )
         if selected is None and not profile.executable.strip() and options:
-            selected = 0
-            option = options[0]
-            self.exe_edit.setText(option.executable)
-            self.arguments_edit.setText(option.arguments)
-            self.working_edit.setText(option.working_directory)
+            selected = next(
+                (index for index, option in enumerate(options) if option.available),
+                None,
+            )
+            if selected is not None:
+                option = options[selected]
+                self.exe_edit.setText(option.executable)
+                self.arguments_edit.setText(option.arguments)
+                self.working_edit.setText(option.working_directory)
         self.launch_option_combo.setCurrentIndex(
             selected if selected is not None else self.launch_option_combo.count() - 1
         )
@@ -1216,6 +1231,8 @@ class MainWindow(QMainWindow):
         if not 0 <= option_index < len(game.launch_options):
             return
         option = game.launch_options[option_index]
+        if not option.available:
+            return
         self.selecting_launch_option = True
         try:
             self.exe_edit.setText(option.executable)
@@ -1358,6 +1375,8 @@ class MainWindow(QMainWindow):
             overlay_app_id=(
                 "480" if game.source.value == "shortcut" else str(game.app_id)
             ),
+            use_default_proton=not game.default_uses_native_runtime,
+            use_native_runtime=game.default_uses_native_runtime,
         )
         self.store.put_profile(profile)
         self.game_changed()
@@ -1477,7 +1496,7 @@ class MainWindow(QMainWindow):
             else:
                 native_session_id = ""
             spec = (
-                build_steam_launch_spec(game)
+                build_steam_launch_spec(game, profile)
                 if profile.launch_through_steam
                 else build_launch_spec(
                     game,

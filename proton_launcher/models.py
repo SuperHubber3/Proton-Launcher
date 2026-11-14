@@ -23,6 +23,10 @@ class SteamLaunchOption:
     executable: str
     arguments: str = ""
     working_directory: str = ""
+    launch_index: int = -1
+    available: bool = True
+    platform: str = "windows"
+    launch_type: str = "default"
 
 
 @dataclass(slots=True)
@@ -37,6 +41,7 @@ class GameEntry:
     shortcut_start_dir: str = ""
     default_executable: str = ""
     launch_options: tuple[SteamLaunchOption, ...] = ()
+    default_uses_native_runtime: bool = False
 
     @property
     def key(self) -> str:
@@ -101,6 +106,7 @@ class LaunchProfile:
     enable_gamescope: bool = False
     enable_wayland: bool = False
     prefer_discrete_gpu: bool = False
+    gpu_device: str = ""
     enable_hdr: bool = False
     force_nvapi: bool = False
     disable_esync: bool = False

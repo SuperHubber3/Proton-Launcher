@@ -93,6 +93,7 @@ class ConfigValidator:
         "working_directory",
         "environment_text",
         "overlay_app_id",
+        "gpu_device",
         "wait_for_executable",
         "followup_mode",
         "followup_executable",

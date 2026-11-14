@@ -124,23 +124,34 @@ def parse_manifest(
     resolved_options: list[SteamLaunchOption] = []
     if installed:
         for option in launch_options or []:
-            executable = _resolve_install_file(installed, option.executable)
-            if not executable:
+            raw_executable = option.executable.strip().strip('"')
+            if not raw_executable:
                 continue
+            relative_executable = raw_executable.replace("%INSTALLDIR%", "").lstrip(
+                "/\\"
+            )
+            executable_path = _case_insensitive_path(installed, relative_executable)
             working_directory = _resolve_install_path(
                 installed, option.working_directory
             )
             resolved_options.append(
                 SteamLaunchOption(
                     option.label.strip() or f"Play {name.strip()}",
-                    executable,
+                    str(executable_path),
                     option.arguments,
                     working_directory,
+                    option.launch_index,
+                    executable_path.is_file(),
+                    option.platform,
+                    option.launch_type,
                 )
             )
+    default_option = next(
+        (option for option in resolved_options if option.available), None
+    )
     default_executable = (
-        resolved_options[0].executable
-        if resolved_options
+        default_option.executable
+        if default_option
         else (resolve_game_executable(installed) if installed else "")
     )
     return GameEntry(
@@ -152,6 +163,9 @@ def parse_manifest(
         installed,
         default_executable=default_executable,
         launch_options=tuple(resolved_options),
+        default_uses_native_runtime=bool(
+            default_option and default_option.platform == "linux"
+        ),
     )
 
 
@@ -209,7 +223,7 @@ def _load_key_table_vdf(handle, keys: list[str]) -> dict[str, Any]:
             raise ValueError(f"Unsupported binary VDF type {value_type}")
 
 
-def _windows_launch_options(data: dict[str, Any]) -> list[SteamLaunchOption]:
+def _supported_launch_options(data: dict[str, Any]) -> list[SteamLaunchOption]:
     launches = data.get("config", {}).get("launch", {})
     result: list[SteamLaunchOption] = []
     if not isinstance(launches, dict):
@@ -221,21 +235,32 @@ def _windows_launch_options(data: dict[str, Any]) -> list[SteamLaunchOption]:
         config = config if isinstance(config, dict) else {}
         oslist = str(config.get("oslist", "")).strip().casefold()
         executable = str(launch.get("executable", "")).strip()
-        if not executable or (oslist and "windows" not in oslist):
+        supports_windows = "windows" in oslist
+        supports_linux = "linux" in oslist
+        if not executable or (oslist and not (supports_windows or supports_linux)):
             continue
-        if str(launch.get("type", "default")).casefold() == "none":
+        launch_type = str(launch.get("type", "default")).strip().casefold()
+        if launch_type == "none":
             continue
         description = str(launch.get("description", "")).strip()
         if not description:
             localized = launch.get("description_loc", {})
             if isinstance(localized, dict):
                 description = str(localized.get("english", "")).strip()
+        platform = (
+            "all"
+            if not oslist or (supports_windows and supports_linux)
+            else "linux" if supports_linux else "windows"
+        )
         result.append(
             SteamLaunchOption(
                 description,
                 executable,
                 str(launch.get("arguments", "")),
                 str(launch.get("workingdir", "")),
+                len(result),
+                platform=platform,
+                launch_type=launch_type or "default",
             )
         )
     return result
@@ -244,7 +269,7 @@ def _windows_launch_options(data: dict[str, Any]) -> list[SteamLaunchOption]:
 def parse_appinfo_launches(
     path: Path, wanted_app_ids: set[int]
 ) -> dict[int, list[SteamLaunchOption]]:
-    """Read Windows launch choices from Steam appinfo V29."""
+    """Read supported launch choices from Steam appinfo V29."""
     result: dict[int, list[SteamLaunchOption]] = {}
     if not wanted_app_ids or not path.is_file():
         return result
@@ -292,7 +317,7 @@ def parse_appinfo_launches(
             if app_id in wanted_app_ids:
                 handle.seek(start + 68)
                 data = _load_key_table_vdf(handle, keys).get("appinfo", {})
-                options = _windows_launch_options(data)
+                options = _supported_launch_options(data)
                 if options:
                     result[app_id] = options
             handle.seek(end)

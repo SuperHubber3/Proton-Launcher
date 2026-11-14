@@ -903,7 +903,67 @@ class CoreTests(unittest.TestCase):
             ),
         )
 
-    def test_appinfo_parser_reads_all_windows_launch_options(self):
+    def test_manifest_keeps_unavailable_steam_launch_options(self):
+        root, library = self.tmp / "Steam", self.tmp / "Library"
+        install = library / "steamapps" / "common" / "A Game"
+        install.mkdir(parents=True)
+        executable = install / "International.exe"
+        executable.touch()
+        manifest = self.tmp / "appmanifest_42.acf"
+        manifest.write_text(
+            '"AppState"\n{\n "appid" "42"\n "name" "A Game"\n'
+            ' "installdir" "A Game"\n}\n'
+        )
+
+        game = parse_manifest(
+            manifest,
+            root,
+            library,
+            [
+                SteamLaunchOption("CN", "Chinese.exe", launch_index=0),
+                SteamLaunchOption("INT", "International.exe", launch_index=1),
+            ],
+        )
+
+        self.assertEqual(len(game.launch_options), 2)
+        self.assertEqual(
+            game.launch_options[0].executable, str(install / "Chinese.exe")
+        )
+        self.assertFalse(game.launch_options[0].available)
+        self.assertTrue(game.launch_options[1].available)
+        self.assertEqual(game.default_executable, str(executable))
+
+    def test_manifest_uses_native_launch_when_windows_depot_is_absent(self):
+        root, library = self.tmp / "Steam", self.tmp / "Library"
+        install = library / "steamapps" / "common" / "Native Game"
+        native = install / "game" / "start.sh"
+        native.parent.mkdir(parents=True)
+        native.touch(mode=0o755)
+        manifest = self.tmp / "appmanifest_42.acf"
+        manifest.write_text(
+            '"AppState"\n{\n "appid" "42"\n "name" "Native Game"\n'
+            ' "installdir" "Native Game"\n}\n'
+        )
+
+        game = parse_manifest(
+            manifest,
+            root,
+            library,
+            [
+                SteamLaunchOption("Windows", "game/start.exe", launch_index=0),
+                SteamLaunchOption(
+                    "Linux", "game/start.sh", launch_index=1, platform="linux"
+                ),
+            ],
+        )
+
+        self.assertEqual(game.default_executable, str(native))
+        self.assertTrue(game.default_uses_native_runtime)
+        self.assertEqual(len(game.launch_options), 2)
+        self.assertFalse(game.launch_options[0].available)
+        self.assertTrue(game.launch_options[1].available)
+
+    def test_appinfo_parser_reads_windows_and_linux_launch_options(self):
         appinfo = {
             "appinfo": {
                 "config": {
@@ -929,6 +989,11 @@ class CoreTests(unittest.TestCase):
                             "executable": "AllPlatforms.exe",
                             "description": "All platforms",
                             "config": {"oslist": ""},
+                        },
+                        "4": {
+                            "executable": "game/start.sh",
+                            "description": "Native Linux",
+                            "config": {"oslist": "linux"},
                         },
                     }
                 }
@@ -974,9 +1039,26 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(
             parse_appinfo_launches(path, {42})[42],
             [
-                SteamLaunchOption("", "Game.exe"),
-                SteamLaunchOption("Open launcher", "Launcher.exe", "--settings"),
-                SteamLaunchOption("All platforms", "AllPlatforms.exe"),
+                SteamLaunchOption("", "Game.exe", launch_index=0),
+                SteamLaunchOption(
+                    "Open launcher",
+                    "Launcher.exe",
+                    "--settings",
+                    launch_index=1,
+                    launch_type="option2",
+                ),
+                SteamLaunchOption(
+                    "All platforms",
+                    "AllPlatforms.exe",
+                    launch_index=2,
+                    platform="all",
+                ),
+                SteamLaunchOption(
+                    "Native Linux",
+                    "game/start.sh",
+                    launch_index=3,
+                    platform="linux",
+                ),
             ],
         )
 
@@ -1264,7 +1346,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(spec.program, "/usr/bin/steam")
         self.assertEqual(spec.arguments, ["steam://rungameid/17954123544073863168"])
 
-    def test_native_steam_game_uses_applaunch(self):
+    def test_steam_game_uses_launch_uri_without_update_workflow(self):
         steam_root = self.tmp / "Steam"
         steam_root.mkdir()
         game = GameEntry(
@@ -1274,7 +1356,85 @@ class CoreTests(unittest.TestCase):
             "proton_launcher.runner.shutil.which", return_value="/usr/bin/steam"
         ):
             spec = build_steam_launch_spec(game)
-        self.assertEqual(spec.arguments, ["-applaunch", "1593500"])
+        self.assertEqual(spec.arguments, ["steam://launch/1593500"])
+
+    def test_steam_launch_spec_uses_selected_launch_type(self):
+        steam_root = self.tmp / "Steam"
+        steam_root.mkdir()
+        install = steam_root / "steamapps" / "common" / "Astral Party"
+        install.mkdir(parents=True)
+        international = install / "8vJXnINT" / "AstralParty_INT.exe"
+        international.parent.mkdir()
+        international.touch()
+        game = GameEntry(
+            GameSource.STEAM,
+            2622000,
+            "Astral Party",
+            steam_root,
+            steam_root,
+            install_dir=install,
+            default_executable=str(international),
+            launch_options=(
+                SteamLaunchOption(
+                    "AstralParty CN Server",
+                    str(install / "8vJXn6CN" / "AstralParty_CN.exe"),
+                    launch_index=0,
+                    available=False,
+                    launch_type="config",
+                ),
+                SteamLaunchOption(
+                    "AstralParty INT(Global) Server",
+                    str(international),
+                    launch_index=1,
+                    launch_type="config",
+                ),
+            ),
+        )
+        profile = LaunchProfile(
+            "default", "Default", game.key, executable=str(international)
+        )
+
+        with patch(
+            "proton_launcher.runner.shutil.which", return_value="/usr/bin/steam"
+        ):
+            spec = build_steam_launch_spec(game, profile)
+
+        self.assertEqual(spec.arguments, ["steam://launch/2622000/dialog"])
+
+    def test_steam_launch_spec_uses_distinct_launch_type_directly(self):
+        steam_root = self.tmp / "Steam"
+        steam_root.mkdir()
+        install = steam_root / "steamapps" / "common" / "A Game"
+        install.mkdir(parents=True)
+        executable = install / "GameDX12.exe"
+        executable.touch()
+        game = GameEntry(
+            GameSource.STEAM,
+            42,
+            "A Game",
+            steam_root,
+            steam_root,
+            install_dir=install,
+            launch_options=(
+                SteamLaunchOption("Play A Game", str(install / "Game.exe")),
+                SteamLaunchOption(
+                    "Play with DirectX 12",
+                    str(executable),
+                    launch_index=1,
+                    launch_type="option1",
+                ),
+            ),
+        )
+        profile = LaunchProfile(
+            "default", "Default", game.key, executable=str(executable)
+        )
+
+        with patch(
+            "proton_launcher.runner.shutil.which", return_value="/usr/bin/steam"
+        ):
+            spec = build_steam_launch_spec(game, profile)
+
+        self.assertEqual(spec.arguments, ["steam://launch/42/option1"])
 
     def test_non_steam_default_override_value(self):
         self.assertEqual(

@@ -13,8 +13,8 @@ Steam overlay, or launch a second program after the game starts.
 
 - Finds Steam games in every detected library and filters runtimes,
   redistributables, and Proton packages from the list.
-- Reads Steam's named launch options and lets you choose the game, launcher, or
-  configuration tool before a direct launch.
+- Reads Steam's named Windows and Linux launch options and lets you choose the
+  game, launcher, or configuration tool before a direct launch.
 - Reads non-Steam shortcuts from each Steam user's `shortcuts.vdf`.
 - Shows ProtonDB ratings for Steam games and non-Steam shortcuts with a local
   Steam App ID.
@@ -91,11 +91,13 @@ remain available.
 
 ### Executables and commands
 
-Steam games with multiple Windows launch entries show a **Steam launch option**
+Steam games with multiple launch entries show a **Steam launch option**
 selector above the executable path. Choosing an entry fills its executable,
-arguments, and working directory. Editing those fields switches the selector to
-**Custom executable**. This controls direct launches; **Launch through Steam**
-still leaves the choice to Steam.
+arguments, and working directory. Entries whose executable is missing remain in
+the list but are disabled. Editing the fields switches the selector to **Custom
+executable**. **Launch through Steam** uses this selection when Steam exposes a
+distinct launch type. If several entries share a type, Steam applies its saved
+choice or displays its own chooser. Custom executables require a direct launch.
 
 Executable mode runs:
 
@@ -157,17 +159,26 @@ profile:
   the selected Proton build. The Steam overlay and Steam Input may not work on
   this display path.
 
-**Configure** also contains discrete-GPU preference, HDR, forced NVAPI, raw
+**Configure** also contains GPU selection, HDR, forced NVAPI, raw
 Wayland mouse input, SDL controller input, and DXVK HUD presets. The
 troubleshooting tab can disable Esync or Fsync, replace DXVK with WineD3D,
 write a Proton log, force large-address-aware mode, or set Wine debug channels.
 These settings are left off by default because they fix specific compatibility
 problems rather than improve every game.
 
-HDR enables native Wayland as well as Proton and Gamescope HDR flags. Discrete
-GPU preference runs the command through `switcherooctl`, which selects the
-system's first discrete GPU. Custom environment entries still apply; an
-enabled toggle takes precedence when both set the same variable.
+HDR enables native Wayland as well as Proton and Gamescope HDR flags.
+
+The **GPU** selector lists the display controllers found in sysfs. Choosing one
+sets the environment that steers OpenGL and Vulkan to that card: PRIME render
+offload variables for the NVIDIA driver, or `DRI_PRIME` and Mesa's device-select
+variables for Mesa drivers, plus `VK_LOADER_DRIVERS_SELECT` so DXVK and VKD3D
+cannot pick another card. With Gamescope enabled, Gamescope also receives
+`--prefer-vk-device`. If the saved GPU is missing at launch, the launch stops
+with an error instead of using another card. **Discrete GPU
+(switcheroo-control)** runs the command through `switcherooctl`, which selects
+the system's first discrete GPU. With WeMod, the GPU choice applies to the game
+only. Custom environment entries still apply; an enabled toggle or GPU choice
+takes precedence when both set the same variable.
 
 ## Steam and overlay options
 
@@ -186,8 +197,11 @@ Small game updates after a switch are normal Steam depot updates when the
 installed build is behind the current manifest. Account switching does not
 change appmanifest state or suppress game updates.
 
-**Launch through Steam** asks Steam to start the selected game or shortcut.
-Steam then owns the Proton choice, launch options, and game process.
+**Launch through Steam** asks Steam to start the selected game or shortcut. For
+games with several start choices, Proton Launcher passes the selected Steam
+launch type when possible. Ambiguous choices use Steam's launch dialog, which
+honors the selection saved in Steam. Steam then owns the Proton choice and game
+process.
 
 **Skip update** sets the selected Steam game's appmanifest `StateFlags` value
 to `4`. Exit Steam before using it; a running Steam client can overwrite the

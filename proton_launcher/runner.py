@@ -8,7 +8,15 @@ import shlex
 import shutil
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
+from .gpus import (
+    GpuDevice,
+    detect_gpus,
+    find_gpu,
+    gamescope_device_argument,
+    gpu_environment,
+)
 from .models import (
     DEFAULT_NON_STEAM_WINEDLLOVERRIDES,
     DEFAULT_WEMOD_WINEDLLOVERRIDES,
@@ -65,6 +73,31 @@ def _runtime_environment(
     return applied
 
 
+def _selected_gpu(profile: LaunchProfile) -> tuple[GpuDevice, list[GpuDevice]] | None:
+    slot = profile.gpu_device.strip()
+    if not slot:
+        return None
+    gpus = detect_gpus()
+    gpu = find_gpu(slot, gpus)
+    if gpu is None:
+        raise ValueError(
+            f"The selected GPU ({slot}) was not found. Choose another GPU under "
+            "Configure."
+        )
+    return gpu, gpus
+
+
+def _apply_gpu_environment(
+    profile: LaunchProfile, environment: dict[str, str]
+) -> set[str]:
+    selected = _selected_gpu(profile)
+    if selected is None:
+        return set()
+    values = gpu_environment(*selected)
+    environment.update(values)
+    return set(values)
+
+
 def _gamescope_arguments(profile: LaunchProfile) -> list[str]:
     arguments: list[str] = []
     mode_flags = {"fullscreen": "-f", "borderless": "-b", "windowed": None}
@@ -96,6 +129,9 @@ def _gamescope_arguments(profile: LaunchProfile) -> list[str]:
         arguments.append("--hdr-enabled")
     if profile.enable_mangohud:
         arguments.append("--mangoapp")
+    selected_gpu = _selected_gpu(profile)
+    if selected_gpu:
+        arguments.extend(gamescope_device_argument(selected_gpu[0]))
     arguments.extend(shlex.split(profile.gamescope_extra_arguments))
     return arguments
 
@@ -112,7 +148,7 @@ def _host_wrapper_arguments(
 ) -> list[str]:
     """Return host-side command elements placed before Proton."""
     arguments: list[str] = []
-    if profile.prefer_discrete_gpu:
+    if profile.prefer_discrete_gpu and not profile.gpu_device.strip():
         switcherooctl = _required_program("switcherooctl", "Discrete GPU preference")
         arguments.extend((switcherooctl, "launch"))
     if profile.enable_gamescope and allow_gamescope:
@@ -195,6 +231,7 @@ def _build_native_launch_spec(
 
     environment = process_environment()
     environment.update(parse_environment_text(profile.environment_text))
+    _apply_gpu_environment(profile, environment)
     if session_id:
         environment["PROTON_LAUNCHER_SESSION_ID"] = session_id
     _apply_overlay_environment(game, profile, environment)
@@ -398,6 +435,7 @@ def build_launch_spec(
         if name not in protected_environment:
             environment[name] = value
     game_only_environment = _runtime_environment(profile, environment)
+    game_only_environment |= _apply_gpu_environment(profile, environment)
     if profile.apply_online_fix:
         environment["WINEDLLOVERRIDES"] = DEFAULT_NON_STEAM_WINEDLLOVERRIDES
     environment["STEAM_COMPAT_DATA_PATH"] = str(prefix_path)
@@ -528,7 +566,34 @@ def build_wemod_launch_spec(
     )
 
 
-def build_steam_launch_spec(game: GameEntry) -> LaunchSpec:
+def _selected_steam_launch_type(game: GameEntry, profile: LaunchProfile | None) -> str:
+    if profile is None or profile.mode != "executable" or not game.launch_options:
+        return "default"
+    executable = expanded_path(profile.executable)
+    matches = [
+        option
+        for option in game.launch_options
+        if expanded_path(option.executable) == executable
+        and option.arguments.strip() == profile.arguments.strip()
+        and (
+            not option.working_directory
+            or expanded_path(option.working_directory)
+            == expanded_path(profile.working_directory)
+        )
+    ]
+    if not matches:
+        raise ValueError(
+            "Launch through Steam requires one of the game's Steam launch options"
+        )
+    option = matches[0]
+    if not option.available:
+        raise ValueError(f"The Steam launch option “{option.label}” is unavailable")
+    return option.launch_type or "default"
+
+
+def build_steam_launch_spec(
+    game: GameEntry, profile: LaunchProfile | None = None
+) -> LaunchSpec:
     """Ask the Steam client to launch a registered Steam or shortcut app."""
     program = shutil.which("steam")
     if not program:
@@ -547,5 +612,26 @@ def build_steam_launch_spec(game: GameEntry) -> LaunchSpec:
         game_id = ((game.app_id & 0xFFFFFFFF) << 32) | 0x02000000
         arguments = [f"steam://rungameid/{game_id}"]
     else:
-        arguments = ["-applaunch", str(game.app_id)]
+        launch_type = _selected_steam_launch_type(game, profile)
+        duplicate_type = (
+            sum(
+                option.launch_type.casefold() == launch_type.casefold()
+                for option in game.launch_options
+            )
+            > 1
+        )
+        if len(game.launch_options) > 1 and (
+            launch_type.casefold() == "config" or duplicate_type
+        ):
+            launch_type = "dialog"
+        suffix = (
+            f"/{quote(launch_type, safe='')}"
+            if launch_type.casefold() != "default"
+            else ""
+        )
+        # Unlike steam://run, this route can select an appinfo launch type and
+        # reports an update requirement instead of immediately repairing files.
+        # Steam's dialog route honors its saved choice when several entries
+        # share a launch type, so it is the only safe external route then.
+        arguments = [f"steam://launch/{game.app_id}{suffix}"]
     return LaunchSpec(program, arguments, process_environment(), str(working))
