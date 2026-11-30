@@ -736,6 +736,79 @@ class InstallTests(unittest.TestCase):
         self.assertTrue((game / "d3d9.dll").is_file())
         self.assertIn("reshade-shaders\\Shaders", (game / "ReShade.ini").read_text())
 
+    def reshade_game(self) -> tuple[Path, gm.ReShadeTarget]:
+        game = self.tmp / "game"
+        game.mkdir()
+        executable = game / "Game.exe"
+        executable.write_bytes(make_pe(gm.MACHINE_AMD64, ("d3d11.dll",)))
+        (game / "dxgi.dll").write_bytes(b"original")
+        return game, gm.detect_reshade_target(executable)
+
+    def install(self, target: gm.ReShadeTarget, api: gm.GraphicsApi):
+        return gm.install_reshade(
+            self.store,
+            "key",
+            "default",
+            target,
+            api,
+            self.client,
+            self.cache,
+            shaders=False,
+        )
+
+    def snapshot(self, game: Path) -> dict[str, bytes]:
+        return {
+            path.relative_to(game).as_posix(): path.read_bytes()
+            for path in game.rglob("*")
+            if path.is_file()
+        }
+
+    def test_update_refused_for_changed_files_changes_nothing(self):
+        game, target = self.reshade_game()
+        self.install(target, gm.API_DXGI)
+        (game / "ReShade.ini").write_text("[GENERAL]\nEdited=1\n")
+        before = self.snapshot(game)
+        manifest = self.store.get("key", gm.RESHADE).to_dict()
+        with self.assertRaisesRegex(gm.GameModError, "ReShade.ini"):
+            self.install(target, gm.API_D3D9)
+        self.assertEqual(self.snapshot(game), before)
+        self.assertEqual(self.store.get("key", gm.RESHADE).to_dict(), manifest)
+        # The old install can still be removed, with the original put back.
+        gm.uninstall_component(self.store, "key", gm.RESHADE, remove_modified=True)
+        self.assertEqual((game / "dxgi.dll").read_bytes(), b"original")
+
+    def test_failed_update_puts_the_previous_install_back(self):
+        game, target = self.reshade_game()
+        self.install(target, gm.API_DXGI)
+        before = self.snapshot(game)
+        previous = self.store.get("key", gm.RESHADE)
+        real_copy = gm._copy_into_place
+        calls = []
+
+        def failing_copy(source, destination):
+            calls.append(destination)
+            if len(calls) == 2:
+                raise OSError("disk full")
+            return real_copy(source, destination)
+
+        with patch.object(gm, "_copy_into_place", failing_copy):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                self.install(target, gm.API_D3D9)
+        self.assertEqual(self.snapshot(game), before)
+        restored = self.store.get("key", gm.RESHADE)
+        self.assertEqual(
+            (restored.version, restored.variant, restored.complete),
+            (previous.version, previous.variant, previous.complete),
+        )
+        self.assertEqual(
+            [(item.path, item.sha256, item.backup) for item in restored.files],
+            [(item.path, item.sha256, item.backup) for item in previous.files],
+        )
+        self.assertEqual(restored.overrides, previous.overrides)
+        gm.uninstall_component(self.store, "key", gm.RESHADE)
+        self.assertEqual((game / "dxgi.dll").read_bytes(), b"original")
+        self.assertFalse((game / "ReShade.ini").exists())
+
     def test_vulkan_is_refused(self):
         executable = self.tmp / "Game.exe"
         executable.write_bytes(make_pe(gm.MACHINE_AMD64, ("vulkan-1.dll",)))

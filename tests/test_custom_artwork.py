@@ -6,10 +6,15 @@ import json
 import os
 import sqlite3
 import stat
+import struct
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from unittest.mock import patch
+
+from PySide6.QtCore import QBuffer, QIODevice
+from PySide6.QtGui import QColor, QImage
 
 from proton_launcher import launcher_artwork
 from proton_launcher.artwork import game_artwork
@@ -44,8 +49,36 @@ from proton_launcher.steamgriddb import (
     parse_envelope,
 )
 
-PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
-JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 24
+
+def _encoded(image_format: str, width: int = 4, height: int = 3) -> bytes:
+    image = QImage(width, height, QImage.Format_RGB32)
+    image.fill(QColor("red"))
+    buffer = QBuffer()
+    buffer.open(QIODevice.WriteOnly)
+    image.save(buffer, image_format)
+    return bytes(buffer.data())
+
+
+def _png_chunk(kind: bytes, payload: bytes) -> bytes:
+    body = kind + payload
+    return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body))
+
+
+def _png_header(width: int, height: int) -> bytes:
+    """A small PNG that claims ``width``×``height`` pixels."""
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", header)
+        + _png_chunk(b"IDAT", zlib.compress(b"\x00" * 4096))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+PNG = _encoded("PNG")
+JPEG = _encoded("JPEG")
+# Only the magic bytes of a PNG: sniffed as one, but not an image.
+PNG_SIGNATURE_ONLY = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
 
 
 def _write(path: Path, data: bytes | str) -> Path:
@@ -92,6 +125,7 @@ class _TempHome(unittest.TestCase):
 class CustomArtworkTests(_TempHome):
     def test_image_type_sniffs_magic_bytes(self):
         self.assertEqual(image_type(PNG), "png")
+        self.assertEqual(image_type(PNG_SIGNATURE_ONLY), "png")
         self.assertEqual(image_type(JPEG), "jpg")
         self.assertEqual(image_type(b"RIFF\x00\x00\x00\x00WEBPVP8 "), "webp")
         self.assertEqual(image_type(b"GIF89a..."), "gif")
@@ -123,6 +157,26 @@ class CustomArtworkTests(_TempHome):
         with self.assertRaises(ArtworkError):
             store_artwork_bytes("custom:abc", "banner", PNG)
         self.assertFalse(game_folder("custom:abc").exists())
+
+    def test_undecodable_image_keeps_the_previous_one(self):
+        stored = store_artwork_bytes("custom:abc", "header", PNG)
+        broken = _write(self.tmp / "broken.png", PNG_SIGNATURE_ONLY)
+        for data_source in (
+            lambda: store_artwork_bytes("custom:abc", "header", PNG_SIGNATURE_ONLY),
+            lambda: store_artwork_file("custom:abc", "header", broken),
+            # A cut-off file: the header decodes, the pixels do not.
+            lambda: store_artwork_bytes("custom:abc", "header", PNG[:-20]),
+        ):
+            with self.assertRaises(ArtworkError):
+                data_source()
+        self.assertEqual(custom_artwork("custom:abc", "header"), stored)
+        self.assertEqual(stored.read_bytes(), PNG)
+
+    def test_rejects_images_with_too_many_pixels_before_decoding(self):
+        with self.assertRaises(ArtworkError) as raised:
+            store_artwork_bytes("custom:abc", "hero", _png_header(60000, 60000))
+        self.assertIn("pixels", str(raised.exception))
+        self.assertIsNone(custom_artwork("custom:abc", "hero"))
 
     def test_remove_deletes_only_that_kind(self):
         store_artwork_bytes("custom:abc", "header", PNG)

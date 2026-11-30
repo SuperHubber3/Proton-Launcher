@@ -18,6 +18,7 @@ This module has no Qt dependency. Network access goes through
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -57,6 +58,12 @@ MARKER_NAME = ".proton-launcher-mod-managers.json"
 RELEASES_PER_PAGE = 50
 EXTRACTORS = ("7z", "7zz", "7za", "bsdtar")
 EXTRACT_POLL_SECONDS = 0.2
+# Budgets for the MO2 archive, far above a real release; they only stop
+# an archive that would fill the prefix's drive.
+MAX_ARCHIVE_MEMBERS = 200_000
+MAX_EXTRACTED_BYTES = 8 * 1024**3
+# How often the extracted tree is measured while the extractor runs.
+EXTRACT_BUDGET_SECONDS = 1.0
 OUTPUT_TAIL = 4096
 _PERCENT_RE = re.compile(rb"(\d{1,3})%")
 
@@ -403,15 +410,22 @@ def _download(
     """Download the plan's asset to ``destination``; return what verified it."""
     expected = expected_hashes(plan.release, plan.asset, client)
     hashers = {item.algorithm: hashlib.new(item.algorithm) for item in expected}
-    with open(destination, "wb") as handle:
-        client.download(
-            plan.asset.url,
-            handle,
-            plan.asset.size,
-            progress,
-            cancel,
-            hashers.values(),
-        )
+    try:
+        with open(destination, "wb") as handle:
+            client.download(
+                plan.asset.url,
+                handle,
+                plan.asset.size,
+                progress,
+                cancel,
+                hashers.values(),
+            )
+    except (OSError, http.client.HTTPException) as error:
+        # A body that ends early raises http.client.IncompleteRead, which is
+        # not an OSError.
+        raise ModManagerError(
+            f"Could not download {plan.asset.name}: {error}"
+        ) from error
     if progress:
         progress("verify", 0, 0)
     return tuple(verify_hashes(expected, hashers))
@@ -436,6 +450,13 @@ def _staging_parent(plan: InstallPlan) -> Path:
 class ArchiveMember:
     name: str
     kind: str  # "file", "dir", "symlink", "hardlink", or "special"
+    # Expanded size from the listing; 0 when the listing does not say.
+    size: int = 0
+
+
+def _listed_size(value: str) -> int:
+    value = value.strip()
+    return int(value) if value.isdigit() else 0
 
 
 def find_extractor(which: Callable[[str], str | None] = shutil.which) -> str:
@@ -522,7 +543,9 @@ def parse_7z_listing(text: str) -> list[ArchiveMember]:
         else:
             directory = fields.get("Folder") == "+" or "D" in windows
             kind = _kind_from_mode(unix, "dir" if directory else "file")
-        members.append(ArchiveMember(fields["Path"], kind))
+        members.append(
+            ArchiveMember(fields["Path"], kind, _listed_size(fields.get("Size", "")))
+        )
     return members
 
 
@@ -534,9 +557,12 @@ def parse_bsdtar_listing(names: str, verbose: str) -> list[ArchiveMember]:
         raise UnsafeArchiveError("bsdtar printed inconsistent archive listings")
     members: list[ArchiveMember] = []
     for name, line in zip(name_lines, mode_lines, strict=True):
-        mode = line.split(maxsplit=1)[0] if line.strip() else ""
+        # mode, links, owner, group, size, date..., name
+        columns = line.split(maxsplit=5)
+        mode = columns[0] if columns else ""
+        size = _listed_size(columns[4]) if len(columns) > 4 else 0
         kind = _kind_from_mode(mode, "dir" if name.endswith("/") else "file")
-        members.append(ArchiveMember(name, kind))
+        members.append(ArchiveMember(name, kind, size))
     return members
 
 
@@ -556,10 +582,15 @@ def check_members(members: Iterable[ArchiveMember]) -> list[str]:
     Absolute paths, drive letters, backslashes, and ``..`` components are
     refused, and so are links of any kind and special files: a mod manager
     archive never needs them, and refusing them means nothing can be written
-    through a link to outside the target.
+    through a link to outside the target. So is an archive with more than
+    :data:`MAX_ARCHIVE_MEMBERS` entries or :data:`MAX_EXTRACTED_BYTES` of
+    listed content, which could fill the prefix's drive.
     """
     names: list[str] = []
-    for member in members:
+    total = 0
+    for count, member in enumerate(members, 1):
+        total += member.size
+        _check_budget(count, total)
         raw = member.name
         if "\\" in raw:
             raise UnsafeArchiveError(f"The archive contains a backslash path: {raw}")
@@ -577,12 +608,41 @@ def check_members(members: Iterable[ArchiveMember]) -> list[str]:
     return names
 
 
+def _check_budget(count: int, size: int) -> None:
+    if count > MAX_ARCHIVE_MEMBERS:
+        raise UnsafeArchiveError(
+            f"The archive has more than {MAX_ARCHIVE_MEMBERS} entries"
+        )
+    if size > MAX_EXTRACTED_BYTES:
+        raise UnsafeArchiveError(
+            f"The archive is larger than {MAX_EXTRACTED_BYTES} bytes when extracted"
+        )
+
+
+def _measure_tree(root: Path) -> None:
+    """Fail when ``root`` holds more than the extraction budget allows."""
+    count = size = 0
+    for directory, dirnames, filenames in os.walk(root, followlinks=False):
+        count += len(dirnames) + len(filenames)
+        for name in filenames:
+            try:
+                size += os.lstat(os.path.join(directory, name)).st_size
+            except OSError:
+                pass  # The extractor is still writing it.
+        _check_budget(count, size)
+
+
 def verify_extracted_tree(root: Path) -> None:
-    """Fail when anything in ``root`` is a link or a special file."""
+    """Fail when anything in ``root`` is a link, a special file, or too big."""
+    count = size = 0
     for directory, dirnames, filenames in os.walk(root, followlinks=False):
         for name in (*dirnames, *filenames):
             path = Path(directory, name)
             info = path.lstat()
+            count += 1
+            if stat.S_ISREG(info.st_mode):
+                size += info.st_size
+            _check_budget(count, size)
             if stat.S_ISLNK(info.st_mode):
                 raise UnsafeArchiveError(
                     f"The archive created a link: {path.relative_to(root)}"
@@ -630,7 +690,9 @@ def safe_extract_7z(
 
     The listing is checked first (see :func:`check_members`), the extractor
     runs with its own path protections, and the result is walked again so a
-    link the listing did not show still fails the install.
+    link the listing did not show still fails the install. The extracted
+    tree is measured while the extractor runs, so an archive whose listing
+    understates its size is stopped near the budget.
     """
     tool = tool or find_extractor()
     check_members(list_archive(tool, archive))
@@ -650,12 +712,16 @@ def safe_extract_7z(
     assert process.stdout is not None
     os.set_blocking(process.stdout.fileno(), False)
     tail = b""
+    measured = time.monotonic()
     if progress:
         progress("extract", 0, 0)
     try:
         while True:
             if cancel and cancel():
                 raise InstallCancelled("The installation was cancelled")
+            if time.monotonic() - measured >= EXTRACT_BUDGET_SECONDS:
+                _measure_tree(destination)
+                measured = time.monotonic()
             chunk = process.stdout.read()
             if chunk:
                 tail = (tail + chunk)[-OUTPUT_TAIL:]
@@ -693,28 +759,90 @@ def _program_root(extracted: Path, executable: str) -> Path:
     raise ModManagerError(f"The archive does not contain {executable}")
 
 
-def merge_tree(source: Path, target: Path) -> None:
-    """Move every file of ``source`` into ``target``, replacing old files.
+@dataclass(slots=True)
+class MergeRollback:
+    """What :func:`merge_tree` changed, to undo it until the update commits.
 
-    Files only ``target`` has (mods, profiles, settings) are kept. Nothing is
-    written through a link already inside ``target``.
+    Replaced files wait in ``backup`` (a folder next to the install, on the
+    same file system) until :meth:`commit` deletes them.
     """
-    for directory, dirnames, filenames in os.walk(source):
-        relative = Path(directory).relative_to(source)
-        destination = target / relative
+
+    target: Path
+    backup: Path
+    # Relative paths, in the order they were changed.
+    created_dirs: list[Path] = field(default_factory=list)
+    added: list[Path] = field(default_factory=list)
+    replaced: list[Path] = field(default_factory=list)
+
+    def restore(self) -> None:
+        """Put the replaced files back and remove what the merge added."""
+        for relative in reversed(self.added):
+            (self.target / relative).unlink(missing_ok=True)
+        for relative in reversed(self.replaced):
+            os.replace(self.backup / relative, self.target / relative)
+        for relative in reversed(self.created_dirs):
+            try:
+                (self.target / relative).rmdir()
+            except OSError:
+                pass
+        shutil.rmtree(self.backup, ignore_errors=True)
+
+    def commit(self) -> None:
+        shutil.rmtree(self.backup, ignore_errors=True)
+
+
+def _check_merge(source: Path, target: Path) -> None:
+    """Find every type conflict between ``source`` and ``target`` first."""
+    for directory, _dirnames, filenames in os.walk(source):
+        destination = target / Path(directory).relative_to(source)
         info = _lstat(destination)
         if info is None:
-            destination.mkdir()
-        elif stat.S_ISLNK(info.st_mode):
+            continue  # Created by the merge; nothing below it exists either.
+        if stat.S_ISLNK(info.st_mode):
             raise ModManagerError(f"{destination} is a link; refusing to update it")
-        elif not stat.S_ISDIR(info.st_mode):
+        if not stat.S_ISDIR(info.st_mode):
             raise ModManagerError(f"{destination} is a file, not a folder")
         for name in filenames:
             existing = _lstat(destination / name)
             if existing is not None and stat.S_ISDIR(existing.st_mode):
                 raise ModManagerError(f"{destination / name} is a folder, not a file")
-            # rename() replaces a link itself, never what it points to.
-            os.replace(Path(directory, name), destination / name)
+
+
+def merge_tree(source: Path, target: Path) -> MergeRollback:
+    """Move every file of ``source`` into ``target``, replacing old files.
+
+    Files only ``target`` has (mods, profiles, settings) are kept. Nothing is
+    written through a link already inside ``target``. Every conflict is
+    found before anything changes, and a failure part way restores the old
+    files. On success the caller calls :meth:`MergeRollback.commit` once the
+    update is recorded, or :meth:`MergeRollback.restore` to undo it.
+    """
+    _check_merge(source, target)
+    rollback = MergeRollback(
+        target,
+        Path(tempfile.mkdtemp(prefix=TEMP_PREFIX + "rollback-", dir=target.parent)),
+    )
+    try:
+        for directory, _dirnames, filenames in os.walk(source):
+            relative = Path(directory).relative_to(source)
+            destination = target / relative
+            if _lstat(destination) is None:
+                destination.mkdir()
+                rollback.created_dirs.append(relative)
+            for name in filenames:
+                path = relative / name
+                if _lstat(target / path) is not None:
+                    (rollback.backup / relative).mkdir(parents=True, exist_ok=True)
+                    # rename() moves a link itself, never what it points to.
+                    os.replace(target / path, rollback.backup / path)
+                    rollback.replaced.append(path)
+                else:
+                    rollback.added.append(path)
+                os.replace(Path(directory, name), target / path)
+    except BaseException:
+        rollback.restore()
+        raise
+    return rollback
 
 
 def _lstat(path: Path) -> os.stat_result | None:
@@ -763,9 +891,7 @@ def install_archive(
         root = _program_root(extract_dir, plan.manager.executable)
         target = plan.install_dir
         _check_not_link(target, "The install folder")
-        if plan.update:
-            merge_tree(root, target)
-        else:
+        if not plan.update:
             if target.is_dir():
                 target.rmdir()  # plan_install() checked that it is empty
             os.rename(root, target)
@@ -775,11 +901,20 @@ def install_archive(
                 # MO2 uses the portable instance next to the program when
                 # this file exists, instead of asking for a global instance.
                 (target / "portable.txt").touch()
-        write_marker(plan.prefix, plan.manager, plan.release.tag, target)
+            write_marker(plan.prefix, plan.manager, plan.release.tag, target)
+            return InstallResult(plan.executable, verified, plan.update)
+        # The replaced files stay recoverable until the update is recorded.
+        rollback = merge_tree(root, target)
+        try:
+            write_marker(plan.prefix, plan.manager, plan.release.tag, target)
+        except BaseException:
+            rollback.restore()
+            raise
+        rollback.commit()
         return InstallResult(plan.executable, verified, plan.update)
     except ProtonBuildError:
         raise
-    except OSError as error:
+    except (OSError, http.client.HTTPException) as error:
         raise ModManagerError(
             f"Could not install {plan.manager.name}: {error}"
         ) from error
@@ -831,18 +966,22 @@ def download_installer(
     if name != plan.asset.name or name.startswith("."):
         raise ModManagerError(f"Unexpected installer name: {plan.asset.name}")
     parent = _staging_parent(plan)
-    staging = Path(tempfile.mkdtemp(prefix=TEMP_PREFIX + "extract-", dir=parent))
+    try:
+        staging = Path(tempfile.mkdtemp(prefix=TEMP_PREFIX + "extract-", dir=parent))
+    except OSError as error:
+        raise ModManagerError(f"Could not download {name}: {error}") from error
+    finished = False
     try:
         path = staging / name
         verified = _download(plan, client, path, progress, cancel)
         if cancel and cancel():
             raise InstallCancelled("The installation was cancelled")
-    except ProtonBuildError:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    except OSError as error:
-        shutil.rmtree(staging, ignore_errors=True)
+        finished = True
+    except (OSError, http.client.HTTPException) as error:
         raise ModManagerError(f"Could not download {name}: {error}") from error
+    finally:
+        if not finished:
+            shutil.rmtree(staging, ignore_errors=True)
     return DownloadedInstaller(plan, path, verified, _signature(plan.executable))
 
 

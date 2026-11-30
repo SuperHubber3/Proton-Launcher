@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import (
     QAbstractListModel,
+    QItemSelection,
     QItemSelectionModel,
     QModelIndex,
     QObject,
@@ -383,7 +384,7 @@ class LibrarySidebar(QWidget):
         self.view.setIconSize(QSize(THUMBNAIL_SIZE, THUMBNAIL_SIZE))
         layout.addWidget(self.view, 1)
         self.search_edit.textChanged.connect(self._search_changed)
-        self.view.selectionModel().currentChanged.connect(self._current_changed)
+        self.view.selectionModel().selectionChanged.connect(self._selection_changed)
         self.setMinimumWidth(220)
 
     def _search_changed(self, text: str) -> None:
@@ -394,16 +395,18 @@ class LibrarySidebar(QWidget):
             self.syncing = False
         self.select_key(self.current_key)
 
-    def _current_changed(self, current: QModelIndex, _previous: QModelIndex) -> None:
-        # Focusing the list moves the current row without selecting it; only
-        # a click or a key press that selects a row picks a game.
-        if (
-            self.syncing
-            or not current.isValid()
-            or not self.view.selectionModel().isSelected(current)
-        ):
+    def _selection_changed(
+        self, selected: QItemSelection, _deselected: QItemSelection
+    ) -> None:
+        # A click moves the current row first and selects it afterwards, and
+        # focusing the list moves the current row without selecting it, so
+        # only a completed selection picks a game.
+        if self.syncing:
             return
-        key = current.data(KeyRole)
+        indexes = selected.indexes()
+        if len(indexes) != 1:
+            return
+        key = indexes[0].data(KeyRole)
         if key and key != self.current_key:
             self.game_picked.emit(key)
 

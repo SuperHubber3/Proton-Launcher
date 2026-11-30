@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-only
 from __future__ import annotations
 
+import http.client
+import io
 import json
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from proton_launcher import protondb_reports
 from proton_launcher.models import (
     GameEntry,
     GameSource,
@@ -28,6 +32,7 @@ from proton_launcher.protondb_reports import (
     ReportsNotFound,
     Summary,
     fetch_report_page,
+    http_get,
     installation_names,
     load_hints,
     match_proton,
@@ -326,6 +331,38 @@ class FetchTests(unittest.TestCase):
         refreshed = load_hints(APP_ID, _fetcher(), cache, now=later)
         self.assertFalse(refreshed.from_cache)
         self.assertEqual(refreshed.fetched_at, later)
+
+    def test_body_read_errors_become_fetch_errors_and_use_the_cache(self):
+        cache = ReportCache(self.cache_path)
+        load_hints(APP_ID, _fetcher(), cache, now=1000.0)
+
+        class BrokenBody(io.BytesIO):
+            def __init__(self, error):
+                super().__init__()
+                self.error = error
+
+            def read(self, *_args):
+                raise self.error
+
+        errors = [
+            http.client.IncompleteRead(b"partial", 100),
+            http.client.RemoteDisconnected("closed"),
+            http.client.LineTooLong("chunk size"),
+        ]
+        later = 1000.0 + CACHE_MAX_AGE_SECONDS + 1
+        for error in errors:
+            with self.subTest(type(error).__name__):
+                with patch.object(
+                    protondb_reports.urllib.request,
+                    "urlopen",
+                    side_effect=lambda *_a, error=error, **_k: BrokenBody(error),
+                ):
+                    with self.assertRaises(FetchError):
+                        http_get(COUNTS_URL)
+                    hints = load_hints(APP_ID, http_get, cache, now=later)
+                self.assertTrue(hints.from_cache)
+                self.assertEqual(len(hints.reports), 3)
+                self.assertIn("Showing reports saved on", hints.reports_error)
 
     def test_refresh_ignores_fresh_cache(self):
         cache = ReportCache(self.cache_path)

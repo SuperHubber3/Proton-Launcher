@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtCore import QItemSelectionModel, Qt  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
@@ -350,6 +350,38 @@ class LibraryUiTests(unittest.TestCase):
         sidebar.search_edit.clear()
         self.assertEqual(len(self.sidebar_keys()), 3)
         self.assertEqual(sidebar.selected_key(), self.games[0].key)
+
+    def click_sidebar_row(self, row: int) -> None:
+        view = self.library.sidebar.view
+        rect = view.visualRect(self.library.sidebar.proxy.index(row, 0))
+        QTest.mouseClick(view.viewport(), Qt.LeftButton, Qt.NoModifier, rect.center())
+
+    def test_clicking_sidebar_rows_picks_games(self):
+        self.library.sidebar_action.setChecked(True)
+        self.window.show()
+        self.click_sidebar_row(1)
+        self.assertEqual(self.window.current_game().name, "Bravo")
+        self.assertEqual(self.library.sidebar.selected_key(), self.games[1].key)
+
+    def test_clicking_a_search_result_picks_it(self):
+        self.library.sidebar_action.setChecked(True)
+        self.window.show()
+        sidebar = self.library.sidebar
+        self.tag(2, ["Co-op"])
+        QTest.keyClicks(sidebar.search_edit, "co-op")
+        # The selected game is hidden, so nothing in the list is selected.
+        self.assertEqual(sidebar.view.selectionModel().selectedIndexes(), [])
+        self.click_sidebar_row(0)
+        self.assertEqual(self.window.current_game().name, "Charlie")
+        self.assertEqual(sidebar.selected_key(), self.games[2].key)
+
+    def test_moving_the_current_row_without_selecting_does_not_pick(self):
+        self.library.sidebar_action.setChecked(True)
+        sidebar = self.library.sidebar
+        sidebar.view.selectionModel().setCurrentIndex(
+            sidebar.proxy.index(2, 0), QItemSelectionModel.NoUpdate
+        )
+        self.assertEqual(self.window.current_game().name, "Alpha")
 
     def test_sidebar_rows_show_badges_and_load_thumbnails_lazily(self):
         self.library.sidebar_action.setChecked(True)

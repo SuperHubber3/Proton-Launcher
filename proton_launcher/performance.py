@@ -27,15 +27,18 @@ Checked against MangoHud 0.8.4:
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
 import shutil
 import time
 import uuid
+from array import array
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, TextIO
 
 from .models import LaunchProfile
 from .sessions import state_root
@@ -111,15 +114,150 @@ def apply_performance_logging(environment: dict[str, str], output_folder: Path) 
 
 # Log parsing.
 
+# Frames kept one by one, for exact statistics. A longer log (about two hours
+# at 144 FPS) is folded into a histogram and chart buckets instead, so memory
+# stays bounded; its percentiles are then accurate to about 0.1 %
+# (exact for frame times that repeat exactly).
+EXACT_FRAME_LIMIT = 1_000_000
+# Frame rows read from one log; later rows are ignored and the log is marked
+# truncated. At about 100 bytes a row this is roughly 2 GB of log.
+MAX_LOG_ROWS = 20_000_000
+# Characters read per line; a longer line is not a MangoHud row and is skipped.
+MAX_LINE_LENGTH = 64 * 1024
+# Frame times above this (1000 s) are corrupt values, not frames.
+MAX_FRAME_TIME_MS = 1e6
+# Chart buckets kept while aggregating a long log.
+CHART_BUCKETS = 3000
+
+# Histogram for long logs: bins 0.1 % wide from 1 µs to MAX_FRAME_TIME_MS.
+_HISTOGRAM_LOW = 1e-3
+_HISTOGRAM_LOG_RATIO = math.log(1.001)
+_HISTOGRAM_BINS = (
+    math.ceil(math.log(MAX_FRAME_TIME_MS / _HISTOGRAM_LOW) / _HISTOGRAM_LOG_RATIO) + 1
+)
+
+
+class FrameAggregate:
+    """Bounded-size statistics of a log too long to keep frame by frame."""
+
+    __slots__ = (
+        "counts",
+        "sums",
+        "frames",
+        "total_ms",
+        "max_ms",
+        "first_ms",
+        "first_elapsed",
+        "last_elapsed",
+        "elapsed_monotonic",
+        "buckets",
+        "bucket_size",
+    )
+
+    def __init__(self) -> None:
+        self.counts = array("Q", bytes(8 * _HISTOGRAM_BINS))
+        # Summed frame times per bin, so a bin reports the mean of its frames.
+        self.sums = array("d", bytes(8 * _HISTOGRAM_BINS))
+        self.frames = 0
+        self.total_ms = 0.0
+        self.max_ms = 0.0
+        self.first_ms = 0.0
+        self.first_elapsed: float | None = None
+        self.last_elapsed: float | None = None
+        self.elapsed_monotonic = True
+        # [elapsed seconds at frame start, summed seconds at frame start,
+        # slowest frame ms] for runs of bucket_size consecutive frames.
+        self.buckets: list[list[float]] = []
+        self.bucket_size = 1
+
+    def add(self, frame_time: float, elapsed: float | None) -> None:
+        if self.frames == 0:
+            self.first_ms = frame_time
+            self.first_elapsed = elapsed
+        if elapsed is None or (
+            self.last_elapsed is not None and elapsed < self.last_elapsed
+        ):
+            self.elapsed_monotonic = False
+        self.last_elapsed = elapsed
+        if self.frames % self.bucket_size == 0:
+            if len(self.buckets) == CHART_BUCKETS:
+                self.buckets = _merge_buckets(self.buckets)
+                self.bucket_size *= 2
+        if self.frames % self.bucket_size == 0:
+            start = (elapsed or 0.0) - frame_time / 1000
+            self.buckets.append([start, self.total_ms / 1000, frame_time])
+        else:
+            bucket = self.buckets[-1]
+            bucket[2] = max(bucket[2], frame_time)
+        self.frames += 1
+        self.total_ms += frame_time
+        self.max_ms = max(self.max_ms, frame_time)
+        index = int(math.log(frame_time / _HISTOGRAM_LOW) / _HISTOGRAM_LOG_RATIO)
+        index = min(_HISTOGRAM_BINS - 1, max(0, index))
+        self.counts[index] += 1
+        self.sums[index] += frame_time
+
+    def kth(self, rank: int) -> float:
+        """Approximate ``rank``-th fastest frame time (1-based)."""
+        if rank >= self.frames:
+            return self.max_ms
+        seen = 0
+        for index, count in enumerate(self.counts):
+            seen += count
+            if seen >= rank:
+                return self.sums[index] / count
+        return self.max_ms
+
+    def count_above(self, threshold: float) -> int:
+        """Frames slower than ``threshold``, by the mean of each bin."""
+        return sum(
+            count
+            for count, total in zip(self.counts, self.sums, strict=True)
+            if count and total / count > threshold
+        )
+
+
+def _merge_buckets(buckets: list[list[float]]) -> list[list[float]]:
+    """Join neighbouring chart buckets, keeping the start and the slowest frame."""
+    merged = []
+    for index in range(0, len(buckets), 2):
+        pair = buckets[index : index + 2]
+        merged.append([pair[0][0], pair[0][1], max(item[2] for item in pair)])
+    return merged
+
 
 @dataclass(slots=True)
 class FrameLog:
-    """Frames read from one MangoHud CSV log."""
+    """Frames read from one MangoHud CSV log.
+
+    ``frame_times`` and ``elapsed`` hold every frame up to
+    ``EXACT_FRAME_LIMIT``. Past it they are emptied and ``aggregate`` takes
+    over, so a long log never needs memory per frame.
+    """
 
     frame_times: list[float] = field(default_factory=list)  # milliseconds
     elapsed: list[float] = field(default_factory=list)  # seconds since log start
     cpu: str = ""
     gpu: str = ""
+    # More than MAX_LOG_ROWS rows: the rest of the log was not read.
+    truncated: bool = False
+    aggregate: FrameAggregate | None = None
+
+    def add(self, frame_time: float, elapsed: float | None) -> None:
+        if self.aggregate is not None:
+            self.aggregate.add(frame_time, elapsed)
+            return
+        self.frame_times.append(frame_time)
+        if elapsed is not None:
+            self.elapsed.append(elapsed)
+        if len(self.frame_times) > EXACT_FRAME_LIMIT:
+            aggregate = FrameAggregate()
+            with_elapsed = len(self.elapsed) == len(self.frame_times)
+            for index, value in enumerate(self.frame_times):
+                aggregate.add(value, self.elapsed[index] if with_elapsed else None)
+            self.aggregate = aggregate
+            self.frame_times = []
+            self.elapsed = []
 
 
 def _number(value: str) -> float | None:
@@ -130,24 +268,31 @@ def _number(value: str) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def parse_mangohud_log(text: str) -> FrameLog:
-    """Parse a MangoHud CSV log.
+def _bounded_lines(stream: TextIO) -> Iterator[str]:
+    """Complete lines of ``stream`` without their newline.
 
-    The log has a system-information header (``os,cpu,gpu,...`` and a value
-    row), optionally surrounded by ``log_versioning`` lines, followed by a
-    frame header starting with ``fps`` and one row per logged frame.
-    Columns are found by name, so older and newer column sets both work.
-    Logs without a ``frametime`` column use ``1000 / fps``. The final line is
-    dropped when it does not end with a newline (MangoHud ends every row with
-    one, so the file was cut off), and rows that do not parse are skipped.
+    A line longer than ``MAX_LINE_LENGTH`` is skipped without reading it into
+    memory, and a final line without a newline is dropped: MangoHud ends
+    every row with one, so the file was cut off.
     """
+    while True:
+        line = stream.readline(MAX_LINE_LENGTH)
+        if not line:
+            return
+        if line.endswith("\n"):
+            yield line[:-1]
+            continue
+        if len(line) < MAX_LINE_LENGTH:
+            return  # end of file without a newline
+        while line and not line.endswith("\n"):
+            line = stream.readline(MAX_LINE_LENGTH)
+
+
+def _parse_lines(lines: Iterable[str]) -> FrameLog:
     log = FrameLog()
-    lines = text.split("\n")
-    # The piece after the last newline is empty for a complete file and a
-    # partial row for a truncated one.
-    lines.pop()
     system_header: list[str] | None = None
     frame_columns: dict[str, int] | None = None
+    rows = 0
     for raw in lines:
         line = raw.strip("\r")
         if not line.strip():
@@ -168,6 +313,10 @@ def parse_mangohud_log(text: str) -> FrameLog:
                     name.casefold(): index for index, name in enumerate(fields)
                 }
             continue
+        if rows >= MAX_LOG_ROWS:
+            log.truncated = True
+            break
+        rows += 1
         if len(fields) < len(frame_columns):
             continue
         frame_time: float | None = None
@@ -175,22 +324,40 @@ def parse_mangohud_log(text: str) -> FrameLog:
             frame_time = _number(fields[frame_columns["frametime"]])
         else:
             fps = _number(fields[frame_columns["fps"]])
-            frame_time = 1000.0 / fps if fps else None
-        if frame_time is None or frame_time <= 0:
+            frame_time = 1000.0 / fps if fps and fps > 0 else None
+        if frame_time is None or not 0 < frame_time <= MAX_FRAME_TIME_MS:
             continue
+        elapsed: float | None = None
         if "elapsed" in frame_columns:
             elapsed = _number(fields[frame_columns["elapsed"]])
-            if elapsed is None:
+            if elapsed is None or elapsed < 0:
                 continue
-            log.elapsed.append(elapsed / 1e9)
-        log.frame_times.append(frame_time)
+            elapsed /= 1e9  # MangoHud logs nanoseconds since logging started
+        log.add(frame_time, elapsed)
     if len(log.elapsed) != len(log.frame_times):
         log.elapsed = []
     return log
 
 
+def parse_mangohud_log(text: str) -> FrameLog:
+    """Parse a MangoHud CSV log.
+
+    The log has a system-information header (``os,cpu,gpu,...`` and a value
+    row), optionally surrounded by ``log_versioning`` lines, followed by a
+    frame header starting with ``fps`` and one row per logged frame.
+    Columns are found by name, so older and newer column sets both work.
+    Logs without a ``frametime`` column use ``1000 / fps``. The final line is
+    dropped when it does not end with a newline (MangoHud ends every row with
+    one, so the file was cut off), and rows that do not parse or hold
+    impossible values are skipped.
+    """
+    return _parse_lines(_bounded_lines(io.StringIO(text, newline="\n")))
+
+
 def read_mangohud_log(path: Path) -> FrameLog:
-    return parse_mangohud_log(path.read_text(encoding="utf-8", errors="replace"))
+    """Parse a log file as a stream, without reading it into memory at once."""
+    with path.open(encoding="utf-8", errors="replace", newline="\n") as stream:
+        return _parse_lines(_bounded_lines(stream))
 
 
 # Statistics.
@@ -204,9 +371,13 @@ def percentile(sorted_values: list[float], percent: float) -> float:
     """
     if not sorted_values:
         raise ValueError("percentile of no values")
+    return sorted_values[_rank(len(sorted_values), percent) - 1]
+
+
+def _rank(count: int, percent: float) -> int:
     # The tolerance keeps float error from pushing an exact rank up by one.
-    rank = math.ceil(percent * len(sorted_values) / 100 - 1e-9)
-    return sorted_values[min(len(sorted_values), max(1, rank)) - 1]
+    rank = math.ceil(percent * count / 100 - 1e-9)
+    return min(count, max(1, rank))
 
 
 @dataclass(slots=True)
@@ -225,6 +396,8 @@ class PerformanceSummary:
       frame time.
     * ``duration``: seconds covered by the log, from MangoHud's ``elapsed``
       column when present, otherwise the sum of the frame times.
+    * ``truncated``: the log was longer than ``MAX_LOG_ROWS`` and only its
+      start was read.
     """
 
     frames: int = 0
@@ -237,11 +410,36 @@ class PerformanceSummary:
     spikes: int = 0
     cpu: str = ""
     gpu: str = ""
+    truncated: bool = False
+
+
+def _summarize_aggregate(
+    aggregate: FrameAggregate, summary: PerformanceSummary
+) -> PerformanceSummary:
+    count = aggregate.frames
+    median = aggregate.kth((count - 1) // 2 + 1)
+    if count % 2 == 0:
+        median = (median + aggregate.kth(count // 2 + 1)) / 2
+    summary.frames = count
+    summary.avg_fps = 1000.0 * count / aggregate.total_ms
+    summary.low_1_fps = 1000.0 / aggregate.kth(_rank(count, 99))
+    summary.low_01_fps = 1000.0 / aggregate.kth(_rank(count, 99.9))
+    summary.max_frame_time = aggregate.max_ms
+    summary.median_frame_time = median
+    summary.spikes = aggregate.count_above(SPIKE_FACTOR * median)
+    first, last = aggregate.first_elapsed, aggregate.last_elapsed
+    if aggregate.elapsed_monotonic and first is not None and last is not None:
+        summary.duration = last - first + aggregate.first_ms / 1000
+    else:
+        summary.duration = aggregate.total_ms / 1000
+    return summary
 
 
 def summarize_frames(log: FrameLog) -> PerformanceSummary:
+    summary = PerformanceSummary(cpu=log.cpu, gpu=log.gpu, truncated=log.truncated)
+    if log.aggregate is not None:
+        return _summarize_aggregate(log.aggregate, summary)
     times = log.frame_times
-    summary = PerformanceSummary(cpu=log.cpu, gpu=log.gpu)
     if not times:
         return summary
     ordered = sorted(times)
@@ -264,23 +462,59 @@ def summarize_frames(log: FrameLog) -> PerformanceSummary:
     return summary
 
 
+def _monotonic_points(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Keep x from going backwards when frame times and elapsed disagree."""
+    result = []
+    previous = 0.0
+    for seconds, value in points:
+        previous = max(previous, seconds)
+        result.append((previous, value))
+    return result
+
+
 def chart_points(log: FrameLog, max_points: int = 1500) -> list[tuple[float, float]]:
     """(seconds, frame time ms) points for a chart, at most ``max_points``.
 
     Each point is the slowest frame of a run of consecutive frames, so
-    downsampling never hides a spike.
+    downsampling never hides a spike. A point's time is when its first frame
+    started, from MangoHud's ``elapsed`` column when it never goes backwards
+    (so pauses in logging show as gaps), otherwise from the summed frame
+    times.
     """
+    max_points = max(1, max_points)
+    aggregate = log.aggregate
+    if aggregate is not None:
+        buckets = aggregate.buckets
+        while len(buckets) > max_points:
+            buckets = _merge_buckets(buckets)
+        if not buckets:
+            return []
+        if aggregate.elapsed_monotonic:
+            origin = buckets[0][0]
+            points = [(start - origin, slowest) for start, _, slowest in buckets]
+        else:
+            points = [(summed, slowest) for _, summed, slowest in buckets]
+        return _monotonic_points(points)
     times = log.frame_times
     if not times:
         return []
-    bucket = max(1, math.ceil(len(times) / max(1, max_points)))
+    elapsed = log.elapsed
+    use_elapsed = len(elapsed) == len(times) and all(
+        later >= earlier for earlier, later in zip(elapsed, elapsed[1:])
+    )
+    origin = elapsed[0] - times[0] / 1000 if use_elapsed else 0.0
+    bucket = max(1, math.ceil(len(times) / max_points))
     points: list[tuple[float, float]] = []
     clock = 0.0
     for start in range(0, len(times), bucket):
         chunk = times[start : start + bucket]
-        points.append((clock / 1000, max(chunk)))
+        if use_elapsed:
+            seconds = elapsed[start] - times[start] / 1000 - origin
+        else:
+            seconds = clock / 1000
+        points.append((seconds, max(chunk)))
         clock += math.fsum(chunk)
-    return points
+    return _monotonic_points(points) if use_elapsed else points
 
 
 # Session folders.

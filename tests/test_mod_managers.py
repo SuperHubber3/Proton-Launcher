@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -85,7 +86,8 @@ VORTEX_RELEASES = [
         "published_at": "2026-11-18T15:40:45Z",
         "assets": [
             asset("latest.yml"),
-            asset("vortex-setup-2.11.0.exe"),
+            # The size of DialogTests' fake installer.
+            asset("vortex-setup-2.11.0.exe", size=len(b"MZ installer")),
             asset("vortex-setup-2.11.0.exe.blockmap"),
         ],
     },
@@ -93,22 +95,31 @@ VORTEX_RELEASES = [
 
 
 class FakeResponse(io.BytesIO):
-    def __init__(self, body: bytes, status: int = 200):
+    def __init__(self, body: bytes, status: int = 200, error: Exception | None = None):
         super().__init__(body)
         self.status = status
         self.headers = {"content-length": str(len(body))}
+        self.error = error
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = super().read(size)
+        if self.error is not None and not chunk:
+            raise self.error
+        return chunk
 
 
 class FakeOpener:
     def __init__(self):
         self.routes: dict[str, bytes] = {}
+        # URL -> error raised once the body has been read up to its end.
+        self.broken: dict[str, Exception] = {}
         self.calls: list[str] = []
 
     def __call__(self, url, headers, timeout):
         self.calls.append(url)
         if url not in self.routes:
             raise OSError("offline")
-        return FakeResponse(self.routes[url])
+        return FakeResponse(self.routes[url], error=self.broken.get(url))
 
 
 def make_game(root: Path) -> GameEntry:
@@ -258,6 +269,43 @@ class ListingTests(unittest.TestCase):
             with self.assertRaisesRegex(UnsafeArchiveError, "link"):
                 mm.verify_extracted_tree(root)
 
+    def test_listings_report_sizes(self):
+        members = mm.parse_7z_listing(
+            "----------\nPath = a\nSize = 5000\nAttributes = A -rw-r--r--\n\n"
+            "Path = d\nSize = 0\nAttributes = D drwxr-xr-x\n\n"
+            "Path = b\nSize = \nAttributes = A\n"
+        )
+        self.assertEqual([item.size for item in members], [5000, 0, 0])
+        members = mm.parse_bsdtar_listing(
+            "a\nd/\n",
+            "-rw-r--r--  0 0      0        5000 Nov 30 16:52 a\n"
+            "drwxr-xr-x  0 0      0           0 Nov 30 16:52 d/\n",
+        )
+        self.assertEqual([item.size for item in members], [5000, 0])
+
+    def test_check_members_enforces_count_and_size_budgets(self):
+        members = [mm.ArchiveMember(f"f{index}", "file", 10) for index in range(4)]
+        self.assertEqual(len(mm.check_members(members)), 4)
+        with patch.object(mm, "MAX_ARCHIVE_MEMBERS", 3):
+            with self.assertRaisesRegex(UnsafeArchiveError, "more than 3"):
+                mm.check_members(members)
+        with patch.object(mm, "MAX_EXTRACTED_BYTES", 39):
+            with self.assertRaisesRegex(UnsafeArchiveError, "larger"):
+                mm.check_members(members)
+
+    def test_extracted_tree_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "sub").mkdir()
+            (root / "sub" / "file").write_bytes(b"x" * 100)
+            mm.verify_extracted_tree(root)
+            with patch.object(mm, "MAX_EXTRACTED_BYTES", 99):
+                with self.assertRaisesRegex(UnsafeArchiveError, "larger"):
+                    mm.verify_extracted_tree(root)
+            with patch.object(mm, "MAX_ARCHIVE_MEMBERS", 1):
+                with self.assertRaisesRegex(UnsafeArchiveError, "more than 1"):
+                    mm.verify_extracted_tree(root)
+
     def test_missing_extractor_is_reported(self):
         with self.assertRaisesRegex(mm.ModManagerError, "7-Zip"):
             mm.find_extractor(lambda _name: None)
@@ -338,6 +386,28 @@ class ExtractionTests(unittest.TestCase):
             with self.subTest(tool=tool):
                 with self.assertRaises(UnsafeArchiveError):
                     mm.safe_extract_7z(archive, self.destination(), tool=tool)
+
+    def test_oversized_archive_is_refused_before_extraction(self):
+        archive = build_archive(self.tmp, {"ModOrganizer.exe": b"MZ" * 100})
+        for tool in EXTRACTORS:
+            with self.subTest(tool=tool):
+                target = self.destination()
+                with patch.object(mm, "MAX_EXTRACTED_BYTES", 199):
+                    with self.assertRaisesRegex(UnsafeArchiveError, "larger"):
+                        mm.safe_extract_7z(archive, target, tool=tool)
+                self.assertEqual(list(target.iterdir()), [])
+
+    def test_listing_that_understates_sizes_still_fails(self):
+        archive = build_archive(self.tmp, {"ModOrganizer.exe": b"MZ" * 100})
+        lying = [mm.ArchiveMember("ModOrganizer.exe", "file", 1)]
+        for tool in EXTRACTORS:
+            with self.subTest(tool=tool):
+                with (
+                    patch.object(mm, "list_archive", return_value=lying),
+                    patch.object(mm, "MAX_EXTRACTED_BYTES", 199),
+                ):
+                    with self.assertRaisesRegex(UnsafeArchiveError, "larger"):
+                        mm.safe_extract_7z(archive, self.destination(), tool=tool)
 
     def test_cancel_stops_extraction(self):
         archive = build_archive(self.tmp, {"ModOrganizer.exe": b"MZ"})
@@ -425,7 +495,10 @@ class ArchiveInstallTests(unittest.TestCase):
     def test_checksum_mismatch_installs_nothing(self):
         archive = build_archive(self.tmp, {"ModOrganizer.exe": b"MZ"})
         plan = self.plan(archive.read_bytes())
-        self.opener.routes[plan.asset.url] = b"tampered"
+        # Same length, so only the digest catches it.
+        self.opener.routes[plan.asset.url] = bytes(
+            byte ^ 0xFF for byte in archive.read_bytes()
+        )
         with self.assertRaises(ChecksumError):
             mm.install_archive(plan, self.client)
         modding = mm.drive_c(self.prefix) / "Modding"
@@ -452,6 +525,90 @@ class ArchiveInstallTests(unittest.TestCase):
             self.plan(archive.read_bytes(), digest=False), self.client
         )
         self.assertEqual(result.verified_by, ())
+
+    def install_first(self) -> Path:
+        first = build_archive(
+            self.tmp,
+            {"ModOrganizer.exe": b"old", "plugins": b"a file", "lib/a.dll": b"a"},
+            name="first.7z",
+        )
+        mm.install_archive(self.plan(first.read_bytes(), tag="v2.5.1"), self.client)
+        return mm.drive_c(self.prefix) / "Modding" / "MO2"
+
+    def snapshot(self, root: Path) -> dict[str, bytes | None]:
+        return {
+            path.relative_to(root).as_posix(): (
+                path.read_bytes() if path.is_file() else None
+            )
+            for path in root.rglob("*")
+        }
+
+    def assert_unchanged(self, target: Path, before: dict) -> None:
+        self.assertEqual(self.snapshot(target), before)
+        self.assertEqual(
+            mm.detect_installed(mm.MOD_ORGANIZER_2, self.prefix).version, "v2.5.1"
+        )
+        leftovers = [
+            item.name
+            for item in target.parent.iterdir()
+            if item.name.startswith(".proton-launcher-") and item.name != mm.MARKER_NAME
+        ]
+        self.assertEqual(leftovers, [])
+
+    def test_update_conflict_is_found_before_anything_changes(self):
+        target = self.install_first()
+        before = self.snapshot(target)
+        # The new release has a plugins folder where the old one has a file.
+        second = build_archive(
+            self.tmp,
+            {"ModOrganizer.exe": b"new", "plugins/new.dll": b"n", "lib/b.dll": b"b"},
+            name="second.7z",
+        )
+        with self.assertRaisesRegex(mm.ModManagerError, "plugins"):
+            mm.install_archive(self.plan(second.read_bytes()), self.client)
+        self.assert_unchanged(target, before)
+
+    def test_failed_update_restores_replaced_files(self):
+        target = self.install_first()
+        before = self.snapshot(target)
+        second = build_archive(
+            self.tmp,
+            {
+                "ModOrganizer.exe": b"new",
+                "lib/a.dll": b"new a",
+                "lib/b.dll": b"b",
+                "new/c.dll": b"c",
+                "zz.dll": b"z",
+            },
+            name="second.7z",
+        )
+        real_replace = os.replace
+
+        def failing_replace(source, destination):
+            if Path(destination).name == "c.dll":
+                raise OSError("disk full")
+            return real_replace(source, destination)
+
+        with patch.object(mm.os, "replace", failing_replace):
+            with self.assertRaisesRegex(mm.ModManagerError, "disk full"):
+                mm.install_archive(self.plan(second.read_bytes()), self.client)
+        self.assert_unchanged(target, before)
+
+    def test_oversized_archive_is_refused_before_extraction(self):
+        archive = build_archive(self.tmp, {"ModOrganizer.exe": b"MZ" * 100})
+        with patch.object(mm, "MAX_EXTRACTED_BYTES", 50):
+            with self.assertRaisesRegex(UnsafeArchiveError, "larger"):
+                mm.install_archive(self.plan(archive.read_bytes()), self.client)
+        self.assertFalse((mm.drive_c(self.prefix) / "Modding" / "MO2").exists())
+
+    def test_interrupted_download_is_a_mod_manager_error(self):
+        archive = build_archive(self.tmp, {"ModOrganizer.exe": b"MZ"})
+        plan = self.plan(archive.read_bytes())
+        self.opener.broken[plan.asset.url] = http.client.IncompleteRead(b"x", 10)
+        with self.assertRaisesRegex(mm.ModManagerError, "Could not download"):
+            mm.install_archive(plan, self.client)
+        modding = mm.drive_c(self.prefix) / "Modding"
+        self.assertEqual(list(modding.iterdir()), [])
 
 
 class PlanTests(unittest.TestCase):
@@ -607,6 +764,20 @@ class VortexInstallerTests(unittest.TestCase):
         self.assertEqual(spec.working_directory, str(download.path.parent))
         mm.cleanup_installer(download)
         self.assertFalse(download.path.parent.exists())
+
+    def test_interrupted_download_is_a_mod_manager_error(self):
+        url = self.release.assets[0].url
+        for error in (
+            http.client.IncompleteRead(b"MZ", 10),
+            http.client.HTTPException("bad response"),
+            OSError("connection reset"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                self.opener.broken[url] = error
+                with self.assertRaisesRegex(mm.ModManagerError, "Could not download"):
+                    self.download()
+                modding = mm.drive_c(self.prefix) / "Modding"
+                self.assertEqual(list(modding.iterdir()), [])
 
     def test_installer_spec_needs_proton(self):
         download = self.download()

@@ -26,15 +26,23 @@ from proton_launcher.artwork_dialog import (  # noqa: E402
     ArtworkDialog,
     SteamGridDBDialog,
 )
+from proton_launcher.cli import resolve_game  # noqa: E402
 from proton_launcher.custom_artwork import custom_artwork  # noqa: E402
 from proton_launcher.external_library import AddGameDialog  # noqa: E402
-from proton_launcher.models import ProtonInstallation  # noqa: E402
+from proton_launcher.models import (  # noqa: E402
+    GameEntry,
+    GameSource,
+    ProtonInstallation,
+)
 from proton_launcher.profiles import ConfigStore  # noqa: E402
 from proton_launcher.settings_dialog import SettingsDialog  # noqa: E402
 from proton_launcher.steam_shortcut_ui import RemoveShortcutsDialog  # noqa: E402
 from proton_launcher.steam_shortcuts import (  # noqa: E402
     LAUNCHER_TAG,
     SteamUser,
+    _launch_arguments,
+    build_spec,
+    launcher_command,
     load_shortcuts,
 )
 from proton_launcher.ui import MainWindow  # noqa: E402
@@ -99,6 +107,19 @@ class _FakeSGDB:
         else:
             return 500, b"", {}
         return 200, json.dumps({"success": True, "data": data}).encode(), {}
+
+
+class _DeferredPool:
+    """Stands in for QThreadPool: tasks run when the test says so."""
+
+    def __init__(self):
+        self.tasks = []
+
+    def start(self, task) -> None:
+        self.tasks.append(task)
+
+    def run_next(self) -> None:
+        self.tasks.pop(0).run()
 
 
 class ArtworkUiTests(unittest.TestCase):
@@ -269,6 +290,46 @@ class ArtworkUiTests(unittest.TestCase):
         dialog.deleteLater()
         sgdb.deleteLater()
 
+    def test_steamgriddb_late_results_after_a_new_search_are_dropped(self):
+        window = self.make_window()
+        game = self.add_game(window)
+        fake = _FakeSGDB()
+
+        def transport(url, headers, timeout, limit):
+            if "/search/autocomplete/Nothing" in url:
+                body = json.dumps({"success": True, "data": []}).encode()
+                return 200, body, {}
+            return fake(url, headers, timeout, limit)
+
+        pool = _DeferredPool()
+        sgdb = SteamGridDBDialog("key", game, "capsule", window, transport, pool)
+        sgdb.start()
+        pool.run_next()  # the search finds a game and asks for its images
+        images_task = pool.tasks.pop(0)
+        sgdb.search_edit.setText("Nothing")
+        sgdb.search()
+        pool.run_next()  # no games: the list is emptied
+        self.assertEqual(sgdb.game_combo.count(), 0)
+        images_task.run()
+        self.assertEqual(sgdb.images.count(), 0)
+        self.assertIn("no matching game", sgdb.status.text())
+
+        # A download started before the game list changed is not used either.
+        sgdb.search_edit.setText("My Game")
+        sgdb.search()
+        pool.run_next()
+        pool.run_next()
+        pool.tasks.clear()  # thumbnails
+        sgdb.images.item(0).setSelected(True)
+        sgdb.use_selected()
+        download_task = pool.tasks.pop()
+        sgdb.search()
+        pool.run_next()
+        download_task.run()
+        self.assertIsNone(sgdb.image_data)
+        self.assertNotEqual(sgdb.result(), QDialog.Accepted)
+        sgdb.deleteLater()
+
     def test_steamgriddb_error_is_shown(self):
         window = self.make_window()
         game = self.add_game(window)
@@ -354,6 +415,39 @@ class ArtworkUiTests(unittest.TestCase):
         window.steam_shortcuts.add_current()
         self.assertEqual(len(load_shortcuts(user.shortcuts_path)["shortcuts"]), 2)
         self.assertIn("Updated", window.status.text())
+
+    def test_add_to_steam_stores_the_full_key_and_updates_legacy_shortcuts(self):
+        window = self.make_window()
+        self.add_game(window)
+        (user,) = self.steam_setup(window)
+        root = user.steam_root
+        other_root = self.tmp / "Other Steam"
+        game = GameEntry(GameSource.STEAM, 400, "Portal", root, root)
+        twin = GameEntry(GameSource.STEAM, 400, "Portal", other_root, other_root)
+        profile = window.current_profile
+        document = load_shortcuts(user.shortcuts_path)
+        # Written by an older version, before the second Steam root existed.
+        legacy = build_spec(
+            "Portal", "steam:400", profile.id, launcher_command()
+        ).launch_options
+        document["shortcuts"]["1"] = {
+            "appid": -7,
+            "AppName": "Portal",
+            "Exe": '"/usr/bin/proton-launcher"',
+            "LaunchOptions": legacy,
+            "tags": {"0": LAUNCHER_TAG},
+        }
+        _touch(user.shortcuts_path, vdf.binary_dumps(document))
+        window.games = [*window.games, game, twin]
+        with patch.object(window, "current_game", return_value=game):
+            window.steam_shortcuts.add_current()
+        entries = list(load_shortcuts(user.shortcuts_path)["shortcuts"].values())
+        self.assertEqual(len(entries), 2)
+        self.assertIn("Updated", window.status.text())
+        self.assertEqual(entries[1]["appid"], -7)
+        reference, profile_id = _launch_arguments(entries[1]["LaunchOptions"])
+        self.assertEqual((reference, profile_id), (game.key, profile.id))
+        self.assertIs(resolve_game(window.games, reference), game)
 
     def test_add_to_steam_asks_for_the_account(self):
         window = self.make_window()

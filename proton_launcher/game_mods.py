@@ -1203,6 +1203,49 @@ class UninstallResult:
     finished: bool = True
 
 
+_INTACT = "intact"
+_MODIFIED = "modified"
+_NOT_A_FILE = "not a file"
+_MISSING = "missing"
+
+
+def _inspect_install(
+    install: ComponentInstall,
+) -> tuple[Path, list[tuple[InstalledFile, str]]]:
+    """Check an install's files without changing anything.
+
+    Returns the game folder and each file's state: intact, modified, not a
+    regular file any more, or missing. A link anywhere on the way fails.
+    """
+    game_dir = Path(install.game_dir)
+    if game_dir.is_symlink():
+        raise GameModError(
+            f"The game folder {game_dir} is now a link; refusing to remove "
+            "files through it"
+        )
+    if not game_dir.is_dir():
+        raise GameModError(
+            f"The game folder {game_dir} does not exist. Is its drive mounted?"
+        )
+    # Check every path first so a link anywhere changes nothing at all.
+    for name in [record.path for record in install.files] + list(install.directories):
+        _check_no_links(game_dir, _relative(name))
+    states: list[tuple[InstalledFile, str]] = []
+    for record in install.files:
+        target = game_dir / _relative(record.path)
+        info = _lstat(target)
+        if info is None:
+            state = _MISSING
+        elif not stat.S_ISREG(info.st_mode):
+            state = _NOT_A_FILE
+        elif file_sha256(target) != record.sha256:
+            state = _MODIFIED
+        else:
+            state = _INTACT
+        states.append((record, state))
+    return game_dir, states
+
+
 def uninstall_component(
     store: ManifestStore,
     game_key: str,
@@ -1220,34 +1263,21 @@ def uninstall_component(
         raise GameModError(
             f"{COMPONENT_NAMES.get(component, component)} is not installed"
         )
-    game_dir = Path(install.game_dir)
-    if game_dir.is_symlink():
-        raise GameModError(
-            f"The game folder {game_dir} is now a link; refusing to remove "
-            "files through it"
-        )
-    if not game_dir.is_dir():
-        raise GameModError(
-            f"The game folder {game_dir} does not exist. Is its drive mounted?"
-        )
-    # Check every path first so a link anywhere changes nothing at all.
-    for name in [record.path for record in install.files] + list(install.directories):
-        _check_no_links(game_dir, _relative(name))
+    game_dir, states = _inspect_install(install)
     backup_root = store.backup_dir(game_key, component)
     result = UninstallResult(component, profile_id=install.profile_id)
     remaining: list[InstalledFile] = []
-    for record in install.files:
+    for record, state in states:
         relative = _relative(record.path)
         target = game_dir / relative
         backup = backup_root / record.backup if record.backup else None
-        info = _lstat(target)
-        if info is None:
+        if state == _MISSING:
             result.missing.append(record.path)
-        elif not stat.S_ISREG(info.st_mode):
+        elif state == _NOT_A_FILE:
             result.modified.append(record.path)
             remaining.append(record)
             continue
-        elif file_sha256(target) != record.sha256:
+        elif state == _MODIFIED:
             result.modified.append(record.path)
             if not remove_modified:
                 remaining.append(record)
@@ -1316,21 +1346,87 @@ class InstallOutcome:
     needs_d3dcompiler: bool = False
 
 
-def _replace_previous(
-    store: ManifestStore, game_key: str, component: str
+def _changed_files_error(component: str, paths: Iterable[str]) -> GameModError:
+    return GameModError(
+        f"The installed {COMPONENT_NAMES[component]} files below were changed "
+        "since they were installed, so they were left in place. Uninstall "
+        "and choose to remove them, then install again:\n" + "\n".join(paths)
+    )
+
+
+def _replace_and_install(
+    store: ManifestStore,
+    game_key: str,
+    install: ComponentInstall,
+    staged: Mapping[str, Path],
+    work: Path,
+    cancel: CancelCheck | None,
 ) -> dict[str, OverrideChange]:
-    """Uninstall an earlier install of ``component`` before installing again."""
-    if store.get(game_key, component) is None:
+    """Install ``staged``, replacing an earlier install of the component.
+
+    Every file of the earlier install is checked before anything changes, so
+    a changed file refuses the update with the earlier install untouched.
+    Copies of its files wait in ``work`` until the new install is complete;
+    when that fails, the earlier install is put back. Returns the earlier
+    install's overrides, for the caller to undo.
+    """
+    component = install.component
+    previous = store.get(game_key, component)
+    if previous is None:
+        install_files(store, game_key, install, staged, cancel)
         return {}
+    game_dir, states = _inspect_install(previous)
+    changed = [
+        record.path for record, state in states if state in (_MODIFIED, _NOT_A_FILE)
+    ]
+    if changed:
+        raise _changed_files_error(component, changed)
+    saved: dict[str, Path] = {}
+    saved_root = Path(tempfile.mkdtemp(prefix="previous-", dir=work))
+    for record, state in states:
+        if state == _INTACT:
+            copy = saved_root / _relative(record.path)
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(game_dir / record.path, copy)
+            saved[record.path] = copy
     result = uninstall_component(store, game_key, component)
     if not result.finished:
-        raise GameModError(
-            f"The installed {COMPONENT_NAMES[component]} files below were changed "
-            "since they were installed, so they were left in place. Uninstall "
-            "and choose to remove them, then install again:\n"
-            + "\n".join(result.modified)
-        )
+        # A file changed after the check above.
+        raise _changed_files_error(component, result.modified)
+    try:
+        install_files(store, game_key, install, staged, cancel)
+    except BaseException as error:
+        _restore_previous(store, game_key, previous, saved, error)
+        raise
     return result.overrides
+
+
+def _restore_previous(
+    store: ManifestStore,
+    game_key: str,
+    previous: ComponentInstall,
+    saved: Mapping[str, Path],
+    error: BaseException,
+) -> None:
+    """Reinstall the copies of an earlier install after an update failed."""
+    restored = ComponentInstall(
+        previous.component,
+        previous.game_dir,
+        previous.version,
+        overrides=dict(previous.overrides),
+        profile_id=previous.profile_id,
+        variant=previous.variant,
+    )
+    try:
+        install_files(store, game_key, restored, saved)
+        restored.installed_at = previous.installed_at
+        restored.complete = previous.complete
+        store.put(game_key, restored)
+    except Exception as restore_error:
+        raise GameModError(
+            f"{error}\n\nThe earlier {COMPONENT_NAMES[previous.component]} could "
+            f"not be put back either: {restore_error}"
+        ) from error
 
 
 def install_reshade(
@@ -1371,7 +1467,6 @@ def install_reshade(
         ini = work / "ReShade.ini"
         ini.write_text(reshade_ini(shader_root), encoding="utf-8", newline="")
         _check_cancel(cancel)
-        replaced = _replace_previous(store, game_key, RESHADE)
         install = ComponentInstall(
             RESHADE,
             str(target.game_dir),
@@ -1381,11 +1476,12 @@ def install_reshade(
         )
         if progress:
             progress("install", 0, 0)
-        install_files(
+        replaced = _replace_and_install(
             store,
             game_key,
             install,
             {f"{api.proxy}.dll": dll, "ReShade.ini": ini},
+            work,
             cancel,
         )
     finally:
@@ -1444,7 +1540,6 @@ def install_bepinex(
         if "winhttp.dll" not in {name.casefold() for name in files}:
             raise GameModError(f"{download.name} does not contain winhttp.dll")
         _check_cancel(cancel)
-        replaced = _replace_previous(store, game_key, BEPINEX)
         install = ComponentInstall(
             BEPINEX,
             str(game.game_dir),
@@ -1454,11 +1549,12 @@ def install_bepinex(
         )
         if progress:
             progress("install", 0, 0)
-        install_files(
+        replaced = _replace_and_install(
             store,
             game_key,
             install,
             {name: extracted / name for name in files},
+            work,
             cancel,
         )
     finally:

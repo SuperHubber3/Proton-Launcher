@@ -143,6 +143,10 @@ class DiagnosticContext:
     proton_error: str = ""
     # SessionManager.records_dir; None skips the last-launch check.
     records_dir: Path | None = None
+    # (game key, session ID) -> (profile ID, profile name) the session was
+    # launched with, from the launch history; None when unknown. Called on
+    # the checks' worker thread.
+    launch_profile: Callable[[str, str], tuple[str, str] | None] | None = None
 
 
 def launch_kind(profile: LaunchProfile) -> str:
@@ -900,6 +904,12 @@ def read_lsfg_profiles(path: Path) -> tuple[list[LsfgProfile], str]:
         active = item.get("active_in", ())
         if isinstance(active, str):
             active = (active,)
+        elif not isinstance(active, (list, tuple)):
+            # lsfg-vk rejects such a file too; report it instead of crashing.
+            return [], (
+                f"profile “{item['name']}”: active_in must be a string or a list "
+                f"of strings, not {type(active).__name__}"
+            )
         profiles.append(
             LsfgProfile(
                 item["name"],
@@ -1341,6 +1351,9 @@ class SessionLog:
     path: Path
     started_at: float
     kind: str
+    # The session record's prefix and ID; empty when the record lacks them.
+    prefix: str = ""
+    session_id: str = ""
 
 
 def latest_session_log(records_dir: Path, game_key: str) -> SessionLog | None:
@@ -1369,7 +1382,14 @@ def latest_session_log(records_dir: Path, game_key: str) -> SessionLog | None:
         if not started:
             with suppress(OSError):
                 started = Path(log_path).stat().st_mtime
-        candidate = (rank, started, SessionLog(Path(log_path), started, kind))
+        log = SessionLog(
+            Path(log_path),
+            started,
+            kind,
+            str(value.get("prefix") or ""),
+            str(value.get("id") or ""),
+        )
+        candidate = (rank, started, log)
         if best is None or candidate[:2] > best[:2]:
             best = candidate
     return best[2] if best else None
@@ -1386,10 +1406,51 @@ def read_log_tail(path: Path, max_bytes: int = LOG_TAIL_BYTES) -> str | None:
         return None
 
 
+# Fix kinds that change the diagnosed profile or its prefix.
+TARGETED_FIX_KINDS = frozenset(
+    {FixKind.PROFILE, FixKind.RUNTIME_OPTIONS, FixKind.WINETRICKS}
+)
+
+
+def _same_path(first: str | Path, second: str | Path) -> bool:
+    return Path(first).resolve(strict=False) == Path(second).resolve(strict=False)
+
+
+def launch_target_note(
+    log: SessionLog,
+    profile: LaunchProfile,
+    prefix: Path,
+    launched_profile: tuple[str, str] | None = None,
+) -> str:
+    """Why fixes read from ``log`` would not apply to ``profile`` and
+    ``prefix``, the diagnosed target; "" when the log came from them.
+
+    ``launched_profile`` is the (ID, name) the launch history recorded for
+    the session, if any; old records only tell the prefix apart."""
+    if launched_profile and launched_profile[0] and launched_profile[0] != profile.id:
+        name = launched_profile[1] or launched_profile[0]
+        return (
+            f"This launch used profile “{name}”; select that profile and run the "
+            "checks again to apply a fix."
+        )
+    if log.prefix and not _same_path(log.prefix, prefix):
+        return (
+            f"This launch used another prefix ({log.prefix}); fixes here would "
+            "change the selected profile's prefix instead."
+        )
+    return ""
+
+
 def check_last_launch(
-    log: SessionLog | None, text: str | None, winetricks: bool = True
+    log: SessionLog | None,
+    text: str | None,
+    winetricks: bool = True,
+    other_target: str = "",
 ) -> list[CheckResult]:
-    """``winetricks`` offers to install missing DLLs into a Proton prefix."""
+    """``winetricks`` offers to install missing DLLs into a Proton prefix,
+    the session's. ``other_target`` (from ``launch_target_note``) says the
+    log came from another profile or prefix: fixes that change the diagnosed
+    one are left out and the note is added to the suggested fix."""
     category = "Last launch"
     if log is None:
         return [
@@ -1433,14 +1494,20 @@ def check_last_launch(
         if match.pattern.key == "missing-dll" and winetricks:
             verbs = missing_dll_verbs(text)
             if verbs:
-                actions = (FixAction.winetricks(verbs),)
+                actions = (FixAction.winetricks(verbs, log.prefix),)
+        fix = match.pattern.fix.format_map(values)
+        if other_target:
+            actions = tuple(
+                action for action in actions if action.kind not in TARGETED_FIX_KINDS
+            )
+            fix = f"{fix} {other_target}"
         results.append(
             CheckResult(
                 category,
                 f"Launch at {when}",
                 match.pattern.status,
                 match.pattern.cause.format_map(values) + repeated,
-                match.pattern.fix.format_map(values),
+                fix,
                 (match.line,),
                 actions,
             )
@@ -1715,7 +1782,17 @@ def run_diagnostics(
         report("Reading the last launch log…")
         log = latest_session_log(context.records_dir, game.key)
         text = read_log_tail(log.path) if log else None
-        results.extend(check_last_launch(log, text, winetricks=kind == "proton"))
+        note = ""
+        if log is not None:
+            launched = None
+            if context.launch_profile is not None and log.session_id:
+                launched = context.launch_profile(game.key, log.session_id)
+            # Launch through Steam always uses the game's own prefix.
+            prefix = game.default_prefix if kind == "steam" else context.prefix
+            note = launch_target_note(log, profile, prefix, launched)
+        results.extend(
+            check_last_launch(log, text, winetricks=kind == "proton", other_target=note)
+        )
     return results
 
 

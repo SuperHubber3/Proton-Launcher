@@ -27,6 +27,10 @@ KIND_LABELS = {
 }
 EXTENSIONS = ("png", "jpg", "webp", "ico", "gif", "bmp")
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
+# Decoded size limit: 8192×8192 at 4 bytes a pixel is 256 MiB.
+MAX_IMAGE_PIXELS = 8192 * 8192
+# Qt's own allocation limit for one decode, in MiB.
+DECODE_ALLOCATION_LIMIT_MB = 256
 
 
 class ArtworkError(ValueError):
@@ -71,6 +75,41 @@ def image_type(data: bytes) -> str | None:
     return None
 
 
+def check_decodes(data: bytes, extension: str) -> None:
+    """Raise ArtworkError unless ``data`` decodes as an ``extension`` image.
+
+    The magic bytes only name the format; a file can carry them and still be
+    no image. The size in the header is checked before any pixel is decoded,
+    so a small file claiming huge dimensions is refused without allocating.
+    """
+    from PySide6.QtCore import QBuffer, QByteArray, QIODevice
+    from PySide6.QtGui import QImageReader
+
+    buffer = QBuffer()
+    buffer.setData(QByteArray(data))
+    buffer.open(QIODevice.ReadOnly)
+    reader = QImageReader(buffer, extension.encode("ascii"))
+    reader.setAutoDetectImageFormat(False)
+    reader.setDecideFormatFromContent(False)
+    size = reader.size()
+    if size.isValid() and size.width() * size.height() > MAX_IMAGE_PIXELS:
+        raise ArtworkError(
+            f"The image is {size.width()}×{size.height()} pixels; the limit is "
+            f"{MAX_IMAGE_PIXELS:,} pixels"
+        )
+    previous_limit = QImageReader.allocationLimit()
+    QImageReader.setAllocationLimit(DECODE_ALLOCATION_LIMIT_MB)
+    try:
+        image = reader.read()
+    finally:
+        QImageReader.setAllocationLimit(previous_limit)
+    if image.isNull() or image.width() * image.height() > MAX_IMAGE_PIXELS:
+        detail = reader.errorString()
+        raise ArtworkError(
+            "The file could not be read as an image" + (f": {detail}" if detail else "")
+        )
+
+
 def custom_artwork(key: str, kind: str, root: Path | None = None) -> Path | None:
     """The custom image of ``kind`` for the game ``key``, if one was set."""
     if kind not in KINDS:
@@ -98,6 +137,7 @@ def store_artwork_bytes(
     extension = image_type(data)
     if extension is None:
         raise ArtworkError("The file is not a PNG, JPEG, WebP, ICO, GIF or BMP image")
+    check_decodes(data, extension)
     folder = game_folder(key, root)
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / f"{kind}.{extension}"

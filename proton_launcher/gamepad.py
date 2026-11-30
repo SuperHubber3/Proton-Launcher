@@ -373,7 +373,7 @@ class GamepadMonitor(QObject):
         self.watcher.directoryChanged.connect(self._schedule_rescan)
         self.fallback_timer = QTimer(self)
         self.fallback_timer.setInterval(5000)
-        self.fallback_timer.timeout.connect(self.rescan)
+        self.fallback_timer.timeout.connect(self._poll)
         self.rescan_timers = []
         for delay in self.RESCAN_DELAYS_MS:
             timer = QTimer(self)
@@ -389,11 +389,22 @@ class GamepadMonitor(QObject):
         if self.running:
             return
         self.running = True
-        # udev creates the node first and applies the uaccess ACL a moment
-        # later, so hotplug rescans twice; without inotify, poll instead.
-        if not self.watcher.addPath(str(self.dev_root)):
-            self.fallback_timer.start()
+        self._watch()
         self.rescan()
+
+    def _watch(self) -> None:
+        """Watch the device folder, or poll while that is not possible.
+
+        udev creates the node first and applies the uaccess ACL a moment
+        later, so hotplug rescans twice. Without inotify, or while the folder
+        is missing (the watcher drops a folder that is removed), poll instead
+        and try to watch again on every poll.
+        """
+        folder = str(self.dev_root)
+        if folder in self.watcher.directories() or self.watcher.addPath(folder):
+            self.fallback_timer.stop()
+        elif not self.fallback_timer.isActive():
+            self.fallback_timer.start()
 
     def stop(self) -> None:
         self.running = False
@@ -408,8 +419,16 @@ class GamepadMonitor(QObject):
         self.unreadable.clear()
 
     def _schedule_rescan(self, *_args) -> None:
+        if not self.running:
+            return
+        # The folder itself may have been removed, which ends its watch.
+        self._watch()
         for timer in self.rescan_timers:
             timer.start()
+
+    def _poll(self) -> None:
+        self._watch()
+        self.rescan()
 
     def rescan(self) -> None:
         if not self.running:

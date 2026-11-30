@@ -4,7 +4,10 @@ from __future__ import annotations
 import json
 import os
 import resource
+import shlex
+import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -12,6 +15,8 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import shiboken6  # noqa: E402
+from PySide6.QtCore import QThreadPool  # noqa: E402
 from PySide6.QtWidgets import QApplication, QTabWidget, QWidget  # noqa: E402
 
 from proton_launcher import diagnostics_dialog  # noqa: E402
@@ -26,14 +31,19 @@ from proton_launcher.diagnostics import (  # noqa: E402
     VulkanQuery,
     check_gpu_choice,
     check_last_launch,
+    check_lsfg,
     check_optional_tools,
     check_proton_build,
     dll_winetricks_verb,
+    latest_session_log,
     missing_dll_verbs,
+    read_lsfg_profiles,
     run_diagnostics,
 )
 from proton_launcher.diagnostics_system import (  # noqa: E402
     MAP_COUNT_RECOMMENDED,
+    NOFILE_CONFIG_FILES,
+    SYSCTL_FILE,
     DriverFacts,
     ProtonBuildInfo,
     SyncPlan,
@@ -50,15 +60,19 @@ from proton_launcher.diagnostics_system import (  # noqa: E402
     find_vulkan_icds,
     gather_driver_facts,
     inspect_proton_build,
+    map_count_command,
     mount_for_path,
+    nofile_command,
     parse_mountinfo,
     pe_bits,
     plan_sync,
+    remount_exec_command,
     resolve_mount_path,
     wow64_active,
 )
 from proton_launcher.gpus import GpuDevice  # noqa: E402
 from proton_launcher.models import GameEntry, GameSource, LaunchProfile  # noqa: E402
+from proton_launcher.upscalers import LsfgInstall  # noqa: E402
 
 NVIDIA = GpuDevice("0000:01:00.0", "10de", "2860", "nvidia", "NVIDIA RTX 4070")
 AMD = GpuDevice("0000:66:00.0", "1002", "15bf", "amdgpu", "AMD Phoenix1", True)
@@ -160,7 +174,7 @@ class FilesystemCheckTests(unittest.TestCase):
         self.assertEqual(native.status, Status.PROBLEM)
         [action] = native.actions
         self.assertEqual(action.kind, FixKind.COPY)
-        self.assertEqual(action.text, "sudo mount -o remount,exec '/mnt/native'")
+        self.assertEqual(action.text, "sudo mount -o remount,exec /mnt/native")
         [proton] = self.check([("game", Path("/mnt/native/game"))])
         self.assertEqual(proton.status, Status.WARNING)
         # exFAT and noexec: one result naming both.
@@ -621,9 +635,11 @@ class FakeHost:
         self.calls.append(("runtime_options", tab))
         return self.accept_options
 
-    def diagnostics_run_winetricks(self, game_key, profile_id, verbs):
+    def diagnostics_run_winetricks(self, game_key, profile_id, verbs, prefix=""):
         self._check(game_key, profile_id)
-        self.calls.append(("winetricks", verbs))
+        self.calls.append(
+            ("winetricks", verbs, prefix) if prefix else ("winetricks", verbs)
+        )
 
     def open_settings(self, initial_tab="general"):
         self.calls.append(("settings", initial_tab))
@@ -889,6 +905,340 @@ class MainWindowHostTests(unittest.TestCase):
         self.assertFalse(window.runtime_option_values["disable_fsync"])
         with self.assertRaises(ValueError):
             window.diagnostics_context(game.key, "another-profile")
+
+    def test_winetricks_fix_refuses_another_prefix(self):
+        from proton_launcher.models import ProtonInstallation
+
+        window, game = self.window()
+        proton = self.tmp / "Proton" / "proton"
+        proton.parent.mkdir()
+        proton.touch()
+        installation = ProtonInstallation("Test", proton, proton.parent, "test")
+        window.protons = [installation]
+        window.default_proton = installation
+        profile_id = window.current_profile.id
+        prefix = window.diagnostics_context(game.key, profile_id).prefix
+        from proton_launcher import ui
+
+        with (
+            patch.object(window, "_start_tool_session") as start,
+            patch.object(ui, "build_winetricks_spec") as build,
+        ):
+            with self.assertRaisesRegex(ValueError, "Run the checks again"):
+                window.diagnostics_run_winetricks(
+                    game.key, profile_id, ["vcrun2022"], str(self.tmp / "other")
+                )
+            start.assert_not_called()
+            window.diagnostics_run_winetricks(
+                game.key, profile_id, ["vcrun2022"], str(prefix)
+            )
+            start.assert_called_once()
+            build.assert_called_once_with(str(proton), prefix, ["vcrun2022"])
+
+    def test_context_looks_up_the_launched_profile(self):
+        from proton_launcher.launch_history import LaunchRecord
+
+        window, game = self.window()
+        context = window.diagnostics_context()
+        self.assertIsNone(context.launch_profile(game.key, "s1"))
+        window.launch_history.tracker.history.add(
+            LaunchRecord("s1", game.key, profile_id="pa", profile_name="Profile A")
+        )
+        self.assertEqual(context.launch_profile(game.key, "s1"), ("pa", "Profile A"))
+        self.assertIsNone(context.launch_profile(game.key, "s2"))
+
+
+def run_shell_fix(command: str, fake_bin: Path) -> subprocess.CompletedProcess:
+    """Run a copyable fix as the user would, minus sudo, with ``fake_bin`` first
+    on PATH so sysctl does not touch the system."""
+    assert command.startswith("sudo "), command
+    environment = dict(os.environ, PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    return subprocess.run(
+        command.removeprefix("sudo "),
+        shell=True,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+class ReviewCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.tmp = Path(self.directory.name)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        sysctl = self.bin / "sysctl"
+        sysctl.write_text(f'#!/bin/sh\necho "$@" >> "{self.tmp}/sysctl-calls"\n')
+        sysctl.chmod(0o755)
+
+    def test_remount_command_quotes_the_mount_point(self):
+        for mount_point in (
+            "/mnt/native",
+            "/run/media/user/Bob's Games",
+            "/mnt/x'; rm -rf ~ #",
+            "/mnt/My Drive",
+        ):
+            command = remount_exec_command(mount_point)
+            self.assertEqual(
+                shlex.split(command),
+                ["sudo", "mount", "-o", "remount,exec", mount_point],
+                command,
+            )
+
+    def test_fix_commands_use_launcher_specific_drop_ins(self):
+        self.assertIn("proton-launcher", SYSCTL_FILE)
+        for path in NOFILE_CONFIG_FILES:
+            self.assertIn("proton-launcher", Path(path).name)
+        self.assertIn(SYSCTL_FILE, map_count_command())
+        for path in NOFILE_CONFIG_FILES:
+            self.assertIn(path, nofile_command())
+
+    def test_sysctl_command_creates_the_file_but_never_overwrites_it(self):
+        target = self.tmp / "sysctl.d" / "80-proton-launcher.conf"
+        target.parent.mkdir()
+        result = run_shell_fix(map_count_command(1234, str(target)), self.bin)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(target.read_text(), "vm.max_map_count = 1234\n")
+        self.assertEqual(
+            (self.tmp / "sysctl-calls").read_text().split(), ["-p", str(target)]
+        )
+        target.write_text("kernel.sysrq = 1\n")
+        result = run_shell_fix(map_count_command(1234, str(target)), self.bin)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(target.read_text(), "kernel.sysrq = 1\n")
+        self.assertIn("vm.max_map_count = 1234", result.stderr)
+
+    def test_nofile_command_creates_files_but_never_overwrites_them(self):
+        system = self.tmp / "system.conf.d" / "proton-launcher-nofile.conf"
+        user = self.tmp / "user.conf.d" / "proton-launcher-nofile.conf"
+        user.parent.mkdir()
+        user.write_text("[Manager]\nDefaultLimitCORE=0\n")
+        command = nofile_command(4096, (str(system), str(user)))
+        result = run_shell_fix(command, self.bin)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(
+            system.read_text(), "[Manager]\nDefaultLimitNOFILE=1024:4096\n"
+        )
+        self.assertEqual(user.read_text(), "[Manager]\nDefaultLimitCORE=0\n")
+        self.assertIn("DefaultLimitNOFILE=1024:4096", result.stderr)
+        self.assertIn(str(user), result.stderr)
+
+
+class LsfgConfigTypeTests(unittest.TestCase):
+    def test_wrong_active_in_type_is_a_configuration_finding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "conf.toml"
+            for value in ("1", "true", "{ a = 1 }", "1.5"):
+                config.write_text(
+                    f'version = 2\n[[profile]]\nname = "x"\nactive_in = {value}\n'
+                )
+                profiles, error = read_lsfg_profiles(config)
+                self.assertEqual(profiles, [], value)
+                self.assertIn("active_in", error, value)
+            # Run through the whole check: it reports the file, not a crash.
+            install = LsfgInstall(Path("/x/VkLayer_LSFGVK.json"), False, "2")
+            result = check_lsfg(
+                LaunchProfile("p", "P", "k"),
+                install,
+                profiles,
+                "/games/Game.exe",
+                config_error=error,
+                config_path=config,
+            )
+            self.assertEqual(result.status, Status.PROBLEM)
+            self.assertIn("active_in", result.explanation)
+
+
+MISSING_DLL_LOG = (
+    "err:module:import_dll Library MSVCP140.dll (needed by game) not found\n"
+)
+
+
+class LastLaunchTargetTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.tmp = Path(self.directory.name)
+        launcher = self.tmp / "Proton" / "proton"
+        (launcher.parent / "files").mkdir(parents=True)
+        launcher.write_text("")
+        launcher.chmod(0o755)
+        self.game = GameEntry(GameSource.SHORTCUT, 42, "Game", self.tmp, self.tmp)
+        self.profile = LaunchProfile(
+            "profile-b", "Profile B", self.game.key, proton_path=str(launcher)
+        )
+        self.records = self.tmp / "sessions"
+        self.records.mkdir()
+
+    def record(self, prefix: Path, text: str, session_id: str = "s1") -> None:
+        log = self.tmp / f"{session_id}.log"
+        log.write_text(text)
+        (self.records / f"{session_id}.json").write_text(
+            json.dumps(
+                {
+                    "id": session_id,
+                    "kind": "primary",
+                    "game_key": self.game.key,
+                    "prefix": str(prefix),
+                    "log_path": str(log),
+                    "started_at": 1.0e9,
+                }
+            )
+        )
+
+    def launch_results(self, prefix: Path, launch_profile=None) -> list[CheckResult]:
+        context = DiagnosticContext(
+            self.game,
+            self.profile,
+            prefix,
+            records_dir=self.records,
+            launch_profile=launch_profile,
+        )
+        results = run_diagnostics(
+            context,
+            runner=lambda *_args: None,
+            which=lambda _program: None,
+            gpus=[],
+            lsfg_install=None,
+            system=SystemFacts([], 2**30, (1024, 2**20), False, "6.1.0"),
+        )
+        return [result for result in results if result.category == "Last launch"]
+
+    def test_session_log_carries_its_prefix_and_id(self):
+        self.record(self.tmp / "prefix-a", "")
+        log = latest_session_log(self.records, self.game.key)
+        self.assertEqual(log.prefix, str(self.tmp / "prefix-a"))
+        self.assertEqual(log.session_id, "s1")
+
+    def test_fixes_apply_only_to_the_prefix_the_log_came_from(self):
+        prefix_a, prefix_b = self.tmp / "prefix-a", self.tmp / "prefix-b"
+        self.record(prefix_a, MISSING_DLL_LOG)
+        [same] = self.launch_results(prefix_a)
+        [action] = same.actions
+        self.assertEqual(action.kind, FixKind.WINETRICKS)
+        self.assertEqual(action.verbs, ("vcrun2022",))
+        self.assertEqual(action.target, str(prefix_a))
+
+        [other] = self.launch_results(prefix_b)
+        self.assertEqual(other.status, Status.PROBLEM)
+        self.assertEqual(other.actions, ())
+        self.assertIn(str(prefix_a), other.fix)
+
+    def test_fixes_apply_only_to_the_profile_the_log_came_from(self):
+        prefix = self.tmp / "prefix"
+        self.record(prefix, "eventfd: Too many open files\n")
+        lookups: list[tuple[str, str]] = []
+
+        def launched(game_key, session_id):
+            lookups.append((game_key, session_id))
+            return ("profile-a", "Profile A")
+
+        [other] = self.launch_results(prefix, launched)
+        self.assertEqual(lookups, [(self.game.key, "s1")])
+        self.assertEqual(other.actions, ())
+        self.assertIn("Profile A", other.fix)
+
+        [same] = self.launch_results(prefix, lambda *_: ("profile-b", "Profile B"))
+        self.assertEqual(same.actions[0].values, (("disable_esync", True),))
+        # Unknown history (old launch, history failed): the prefix decides.
+        [unknown] = self.launch_results(prefix, lambda *_: None)
+        self.assertEqual(unknown.actions[0].values, (("disable_esync", True),))
+
+    def test_check_last_launch_without_a_match_note_keeps_fixes(self):
+        log = SessionLog(Path("/logs/s.log"), 1.0e9, "primary")
+        [result] = check_last_launch(log, MISSING_DLL_LOG, other_target="Used X.")
+        self.assertEqual(result.actions, ())
+        self.assertTrue(result.fix.endswith("Used X."))
+
+
+class ReviewHost(FakeHost):
+    def __init__(self, context):
+        super().__init__(context)
+        self.fresh: DiagnosticContext | None = None
+
+    def diagnostics_context(self, game_key="", profile_id=""):
+        context = super().diagnostics_context(game_key, profile_id)
+        return self.fresh or context
+
+
+class ReviewDialogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setQuitOnLastWindowClosed(False)
+
+    def setUp(self):
+        game = GameEntry(GameSource.SHORTCUT, 42, "Example", Path("/s"), Path("/l"))
+        self.context = DiagnosticContext(
+            game, LaunchProfile("p1", "Fast", game.key), Path("/prefix")
+        )
+        self.seen: list[DiagnosticContext] = []
+
+    def checks(self, context, progress=None):
+        self.seen.append(context)
+        return [CheckResult("GPU", "GPU", Status.OK, "Fine.")]
+
+    def wait(self, condition):
+        deadline = time.monotonic() + 10
+        while not condition() and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.01)
+        self.app.processEvents()
+        self.assertTrue(condition())
+
+    def test_run_again_picks_up_profile_edits(self):
+        host = ReviewHost(self.context)
+        dialog = diagnostics_dialog.DiagnosticsDialog(
+            self.context, run_checks=self.checks, host=host
+        )
+        self.addCleanup(dialog.close)
+        self.wait(lambda: not dialog.running)
+        edited = LaunchProfile("p1", "Fast", self.context.game.key, disable_esync=True)
+        host.fresh = DiagnosticContext(self.context.game, edited, Path("/prefix"))
+        dialog.rerun_button.click()
+        self.wait(lambda: not dialog.running)
+        self.assertEqual(len(self.seen), 2)
+        self.assertTrue(self.seen[1].profile.disable_esync)
+        self.assertIn(("context",), host.calls)
+
+    def test_run_again_without_a_host_reuses_the_context(self):
+        dialog = diagnostics_dialog.DiagnosticsDialog(
+            self.context, run_checks=self.checks
+        )
+        self.addCleanup(dialog.close)
+        self.wait(lambda: not dialog.running)
+        dialog.rerun_button.click()
+        self.wait(lambda: not dialog.running)
+        self.assertEqual(len(self.seen), 2)
+        self.assertIs(self.seen[1], self.context)
+
+    def test_deleting_the_dialog_mid_check_releases_the_task(self):
+        release = threading.Event()
+
+        def slow(context, progress=None):
+            release.wait(10)
+            return []
+
+        dialog = diagnostics_dialog.DiagnosticsDialog(self.context, run_checks=slow)
+        task = dialog.task
+        self.assertIn(task, diagnostics_dialog._RUNNING_TASKS)
+        shiboken6.delete(dialog)
+        release.set()
+        self.assertTrue(QThreadPool.globalInstance().waitForDone(10_000))
+        self.wait(lambda: task not in diagnostics_dialog._RUNNING_TASKS)
+
+    def test_winetricks_fix_names_the_log_prefix(self):
+        host = FakeHost(self.context)
+        dialog = diagnostics_dialog.DiagnosticsDialog(
+            self.context, run_checks=self.checks, host=host
+        )
+        self.addCleanup(dialog.close)
+        self.wait(lambda: not dialog.running)
+        dialog.apply_fix(FixAction.winetricks(["vcrun2022"], "/prefix"))
+        self.assertEqual(host.calls[-1], ("winetricks", ["vcrun2022"], "/prefix"))
 
 
 if __name__ == "__main__":

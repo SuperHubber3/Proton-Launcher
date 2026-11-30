@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Protocol
 
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal, Slot
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QApplication,
@@ -74,8 +74,10 @@ class DiagnosticsFixHost(Protocol):
     ) -> bool: ...
 
     def diagnostics_run_winetricks(
-        self, game_key: str, profile_id: str, verbs: list[str]
-    ) -> None: ...
+        self, game_key: str, profile_id: str, verbs: list[str], prefix: str = ""
+    ) -> None:
+        """``prefix``, when set, is the prefix the fix was found for; raises
+        ValueError when the profile uses another one now."""
 
     def open_settings(self, initial_tab: str = "general") -> None: ...
 
@@ -98,10 +100,32 @@ def select_tab(tabs: QTabWidget, name: str) -> bool:
 _RUNNING_TASKS: set[_DiagnosticsTask] = set()
 
 
+class _TaskReaper(QObject):
+    """Drops finished tasks from _RUNNING_TASKS on the GUI thread, whether or
+    not the dialog that started them still exists."""
+
+    @Slot(object)
+    def release(self, task: _DiagnosticsTask) -> None:
+        _RUNNING_TASKS.discard(task)
+
+
+_reaper: _TaskReaper | None = None
+
+
+def _task_reaper() -> _TaskReaper:
+    # Created on first use, on the GUI thread, which it then lives in.
+    global _reaper
+    if _reaper is None:
+        _reaper = _TaskReaper()
+    return _reaper
+
+
 class _DiagnosticsSignals(QObject):
     progress = Signal(str)
     finished = Signal(object)
     failed = Signal(str)
+    # The task, once run() is done; see _TaskReaper.
+    done = Signal(object)
 
 
 class _DiagnosticsTask(QRunnable):
@@ -129,6 +153,8 @@ class _DiagnosticsTask(QRunnable):
             self._emit(self.signals.failed, f"{type(error).__name__}: {error}")
         else:
             self._emit(self.signals.finished, results)
+        finally:
+            self._emit(self.signals.done, self)
 
 
 class DiagnosticsDialog(QDialog):
@@ -205,7 +231,7 @@ class DiagnosticsDialog(QDialog):
         buttons.addButton(self.rerun_button, QDialogButtonBox.ActionRole)
         buttons.addButton(self.copy_button, QDialogButtonBox.ActionRole)
         buttons.rejected.connect(self.reject)
-        self.rerun_button.clicked.connect(self.start)
+        self.rerun_button.clicked.connect(self.run_again)
         self.copy_button.clicked.connect(self.copy_report)
         layout.addWidget(buttons)
         self.start()
@@ -225,17 +251,24 @@ class DiagnosticsDialog(QDialog):
         task.signals.progress.connect(self.status_label.setText)
         task.signals.finished.connect(self._finished)
         task.signals.failed.connect(self._failed)
+        task.signals.done.connect(_task_reaper().release)
         self.task = task
         _RUNNING_TASKS.add(task)
         QThreadPool.globalInstance().start(task)
+
+    def run_again(self) -> None:
+        """Check again with the profile as the main window shows it now."""
+        if self.host is None:
+            self.start()
+        else:
+            self._refresh_context()
 
     @property
     def running(self) -> bool:
         return self.task is not None
 
     def _release_task(self) -> None:
-        if self.task is not None:
-            _RUNNING_TASKS.discard(self.task)
+        # _TaskReaper drops it from _RUNNING_TASKS.
         self.task = None
 
     def _finished(self, results: list[CheckResult]) -> None:
@@ -399,7 +432,7 @@ class DiagnosticsDialog(QDialog):
                 return True
             case FixKind.WINETRICKS:
                 host.diagnostics_run_winetricks(
-                    game_key, profile_id, list(action.verbs)
+                    game_key, profile_id, list(action.verbs), action.target
                 )
                 self.status_label.setText(
                     f"Winetricks is installing {' '.join(action.verbs)}; run the "

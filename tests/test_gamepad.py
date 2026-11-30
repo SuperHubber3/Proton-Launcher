@@ -321,6 +321,24 @@ class MonitorTests(unittest.TestCase):
         self.process_until(lambda: not self.monitor.repeat_timer.isActive())
         self.assertFalse(self.monitor.repeat_timer.isActive())
 
+    def test_device_folder_recreated_is_watched_again(self):
+        self.monitor.start()
+        watched = str(self.dev_root)
+        self.assertEqual(self.monitor.watcher.directories(), [watched])
+        self.dev_root.rmdir()
+        self.process_until(lambda: not self.monitor.watcher.directories())
+        self.assertEqual(self.monitor.watcher.directories(), [])
+        # Without the folder there is nothing to watch: poll until it returns.
+        self.assertTrue(self.monitor.fallback_timer.isActive())
+        self.dev_root.mkdir()
+        self.monitor.fallback_timer.timeout.emit()
+        self.assertEqual(self.monitor.watcher.directories(), [watched])
+        self.assertFalse(self.monitor.fallback_timer.isActive())
+        # Hotplug is noticed through the watch again.
+        node = self.add_pad("event6")
+        self.process_until(lambda: node in self.monitor.devices)
+        self.assertIn(node, self.monitor.devices)
+
     @unittest.skipIf(os.geteuid() == 0, "root can open any device")
     def test_unreadable_devices_are_skipped_silently(self):
         node = self.add_pad("event9")

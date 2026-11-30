@@ -748,6 +748,68 @@ class ExtractionTests(TempDirTest):
         with self.assertRaisesRegex(pb.UnsafeArchiveError, "neither"):
             self.extract([("dir", "top/", None), ("file", "top/readme", b"x")])
 
+    def test_rejects_archives_over_the_member_budget(self):
+        with patch.object(pb, "MAX_ARCHIVE_MEMBERS", 3):
+            with self.assertRaisesRegex(pb.UnsafeArchiveError, "more than 3"):
+                self.extract(build_entries())
+        self.assertLessEqual(
+            sum(1 for _ in (self.tmp / "out").rglob("*")), 3, "extracted past limit"
+        )
+
+    def test_rejects_archives_over_the_expanded_size_budget(self):
+        top = "GE-Proton11-12"
+        entries = [*build_entries(), ("file", f"{top}/big", b"x" * 4096)]
+        with patch.object(pb, "MAX_EXTRACTED_BYTES", 4096):
+            with self.assertRaisesRegex(pb.UnsafeArchiveError, "larger than"):
+                self.extract(entries)
+        self.assertFalse((self.tmp / "out" / top / "big").exists())
+        shutil.rmtree(self.tmp / "out")
+        with patch.object(pb, "MAX_EXTRACTED_BYTES", 8192):
+            self.assertTrue((self.extract(entries) / "big").is_file())
+
+    def test_rejects_truncated_or_corrupt_compression(self):
+        gz = tar_bytes(build_entries(), "w:gz")
+        bad_crc = bytearray(gz)
+        bad_crc[-8] ^= 0xFF
+        xz = tar_bytes(build_entries(), "w:xz")
+        cases = {
+            "gzip without trailer": gz[:-8],
+            "gzip with bad crc": bytes(bad_crc),
+            "xz without footer": xz[:-12],
+        }
+        zstd = pb._zstd_module()
+        if zstd is not None:
+            plain = tar_bytes(build_entries(), "w")
+            # A zstd frame with a content checksum, minus that checksum.
+            frame = zstd.compress(
+                plain, options={zstd.CompressionParameter.checksum_flag: 1}
+            )
+            cases["zstd without checksum"] = frame[:-4]
+        for index, (name, data) in enumerate(cases.items()):
+            with self.subTest(name):
+                archive = self.tmp / f"archive-{index}.bin"
+                archive.write_bytes(data)
+                destination = self.tmp / f"out-{index}"
+                destination.mkdir()
+                with self.assertRaises(pb.UnsafeArchiveError):
+                    pb.safe_extract(archive, destination)
+                if name.startswith("zstd") and shutil.which("zstd"):
+                    shutil.rmtree(destination)
+                    destination.mkdir()
+                    with patch.object(pb, "_zstd_module", return_value=None):
+                        with self.assertRaises(pb.UnsafeArchiveError):
+                            pb.safe_extract(archive, destination)
+
+    def test_rejects_endless_data_after_the_tar_end(self):
+        plain = tar_bytes(build_entries(), "w") + b"\0" * (64 * 1024)
+        archive = self.tmp / "archive.tar.gz"
+        archive.write_bytes(__import__("gzip").compress(plain))
+        destination = self.tmp / "out"
+        destination.mkdir()
+        with patch.object(pb, "MAX_TRAILING_BYTES", 16 * 1024):
+            with self.assertRaisesRegex(pb.UnsafeArchiveError, "after the end"):
+                pb.safe_extract(archive, destination)
+
     def test_rejects_non_tar_download(self):
         archive = self.tmp / "archive"
         archive.write_bytes(b"<html>not a tarball</html>")
@@ -1040,6 +1102,44 @@ class ClientTests(TempDirTest):
         self.client(token="secret").download("https://example.invalid/file", buffer)
         self.assertEqual(buffer.getvalue(), b"data")
         self.assertNotIn("Authorization", self.opener.calls[-1][1])
+
+    def test_download_checks_release_size_and_content_length_separately(self):
+        url = "https://example.invalid/file"
+        client = self.client()
+
+        def run(body, length, hint):
+            headers = {} if length is None else {"content-length": str(length)}
+            self.opener.routes[url] = FakeResponse(body, headers=headers)
+            buffer = io.BytesIO()
+            try:
+                return client.download(url, buffer, hint), buffer.getvalue()
+            except pb.ProtonBuildError as error:
+                return error, buffer.getvalue()
+
+        # The server announces and sends 3 bytes; the release says 9.
+        result, _ = run(b"abc", 3, 9)
+        self.assertIsInstance(result, pb.ProtonBuildError)
+        # Content-Length disagrees with the release size.
+        result, _ = run(b"abcdefghi", 5, 9)
+        self.assertIsInstance(result, pb.ProtonBuildError)
+        # More than either limit stops before the extra bytes are written.
+        result, written = run(b"x" * 20, None, 9)
+        self.assertIsInstance(result, pb.ProtonBuildError)
+        self.assertLessEqual(len(written), 9)
+        result, written = run(b"x" * 20, 9, 0)
+        self.assertIsInstance(result, pb.ProtonBuildError)
+        self.assertLessEqual(len(written), 9)
+        # Matching sizes, or only one size known, succeed.
+        self.assertEqual(run(b"abcdefghi", 9, 9)[0], 9)
+        self.assertEqual(run(b"abc", 3, 0)[0], 3)
+        self.assertEqual(run(b"abc", None, 3)[0], 3)
+        self.assertEqual(run(b"abc", None, 0)[0], 3)
+
+    def test_release_feed_body_is_capped(self):
+        with patch.object(pb, "MAX_FEED_BYTES", 16):
+            with self.assertRaisesRegex(pb.ProtonBuildError, "larger than"):
+                self.client().fetch_releases(GE)
+        self.assertFalse((self.tmp / "cache" / "ge-proton.json").exists())
 
     def test_format_size(self):
         self.assertEqual(pb.format_size(0), "")

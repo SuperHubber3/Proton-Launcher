@@ -41,6 +41,15 @@ CACHE_VERSION = 1
 CACHE_MAX_AGE_SECONDS = 15 * 60
 CHUNK_SIZE = 1024 * 1024
 CHECKSUM_LIMIT = 64 * 1024
+# A release list of 20 releases is a few hundred KiB.
+MAX_FEED_BYTES = 16 * 1024 * 1024
+# Budgets for one extracted build. Current builds have about 10,000 entries
+# and expand to well under 2 GiB, so these only stop runaway archives.
+MAX_ARCHIVE_MEMBERS = 500_000
+MAX_EXTRACTED_BYTES = 20 * 1024**3
+# Decompressed bytes allowed after the tar end-of-archive marker, which is
+# normally followed only by zero padding up to the 10 KiB record size.
+MAX_TRAILING_BYTES = 16 * 1024 * 1024
 TEMP_PREFIX = ".proton-launcher-"
 STALE_TEMP_SECONDS = 60 * 60
 # Names of temporary entries install_release() and remove_build() create in
@@ -589,7 +598,12 @@ class ReleaseClient:
             with self._open(
                 source.api_url(), self._api_headers(), API_TIMEOUT_SECONDS
             ) as response:
-                body = response.read()
+                body = response.read(MAX_FEED_BYTES + 1)
+            if len(body) > MAX_FEED_BYTES:
+                raise ProtonBuildError(
+                    f"GitHub's release list for {source.name} is larger than "
+                    "expected"
+                )
             payload = json.loads(body)
             releases = parse_releases(payload)
         except (ProtonBuildError, OSError, ValueError) as error:
@@ -627,12 +641,24 @@ class ReleaseClient:
         cancel: CancelCheck | None = None,
         hashers: Iterable[Any] = (),
     ) -> int:
-        """Stream ``url`` into ``handle`` and return the number of bytes."""
+        """Stream ``url`` into ``handle`` and return the number of bytes.
+
+        ``total_hint`` is the size the release lists; when it and the
+        response's Content-Length are known, the download must match each.
+        """
         hashers = list(hashers)
         headers = {"User-Agent": USER_AGENT}
         with self._open(url, headers, DOWNLOAD_TIMEOUT_SECONDS) as response:
-            length = _header(response, "content-length")
-            total = int(length) if length.isdigit() else total_hint
+            length = _header(response, "content-length").strip()
+            announced = int(length) if length.isdigit() else None
+            expected = total_hint if total_hint > 0 else None
+            if announced is not None and expected is not None and announced != expected:
+                raise ProtonBuildError(
+                    f"The server announced {announced} bytes, but the release "
+                    f"lists {expected}"
+                )
+            limit = expected if expected is not None else announced
+            total = limit or 0
             done = 0
             if progress:
                 progress("download", 0, total)
@@ -642,15 +668,19 @@ class ReleaseClient:
                 chunk = response.read(CHUNK_SIZE)
                 if not chunk:
                     break
+                if limit is not None and done + len(chunk) > limit:
+                    raise ProtonBuildError(
+                        f"The download is larger than expected ({limit} bytes)"
+                    )
                 handle.write(chunk)
                 for hasher in hashers:
                     hasher.update(chunk)
                 done += len(chunk)
                 if progress:
                     progress("download", done, total)
-        if total and done != total:
+        if limit is not None and done != limit:
             raise ProtonBuildError(
-                f"The download ended early ({done} of {total} bytes)"
+                f"The download ended early ({done} of {limit} bytes)"
             )
         return done
 
@@ -827,11 +857,23 @@ class _TarSource:
             self.raw.close()
 
     def check_finished(self) -> None:
-        if self.process:
-            if self.stream:
-                self.stream.read()
-            if self.process.wait() != 0:
-                raise ProtonBuildError("zstd could not decompress the archive")
+        """Read past the tar end so the decompressor checks its trailer.
+
+        tarfile stops at the end-of-archive marker; a missing or wrong
+        gzip CRC, xz footer or zstd checksum only shows once the
+        decompressor reaches the end of its stream.
+        """
+        if self.stream:
+            left = MAX_TRAILING_BYTES
+            while chunk := self.stream.read(min(CHUNK_SIZE, left + 1)):
+                left -= len(chunk)
+                if left < 0:
+                    raise UnsafeArchiveError(
+                        "The archive has unexpected data after the end of the "
+                        "tar archive"
+                    )
+        if self.process and self.process.wait() != 0:
+            raise UnsafeArchiveError("zstd could not decompress the archive")
 
 
 def _archive_errors() -> tuple[type[BaseException], ...]:
@@ -839,6 +881,7 @@ def _archive_errors() -> tuple[type[BaseException], ...]:
     errors: list[type[BaseException]] = [
         tarfile.TarError,
         EOFError,
+        gzip.BadGzipFile,
         lzma.LZMAError,
         zlib.error,
     ]
@@ -897,6 +940,8 @@ def safe_extract(
     """
     destination = destination.resolve()
     total = archive.stat().st_size
+    members = 0
+    expanded = 0
     top: str | None = None
     state = _ExtractState(destination)
     archive_errors = _archive_errors()
@@ -910,6 +955,19 @@ def safe_extract(
                 for member in tar:
                     if cancel and cancel():
                         raise InstallCancelled("The installation was cancelled")
+                    members += 1
+                    if members > MAX_ARCHIVE_MEMBERS:
+                        raise UnsafeArchiveError(
+                            f"The archive has more than {MAX_ARCHIVE_MEMBERS} "
+                            "entries"
+                        )
+                    if member.isfile():
+                        expanded += member.size
+                        if expanded > MAX_EXTRACTED_BYTES:
+                            raise UnsafeArchiveError(
+                                "The archive would be larger than "
+                                f"{format_size(MAX_EXTRACTED_BYTES)} when extracted"
+                            )
                     relative = _member_path(member.name)
                     if not relative:
                         continue

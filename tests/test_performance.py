@@ -35,6 +35,7 @@ from proton_launcher.performance import (  # noqa: E402
     parse_mangohud_log,
     percentile,
     performance_history,
+    read_mangohud_log,
     records_performance,
     resolve_log,
     summarize_frames,
@@ -194,6 +195,111 @@ class StatisticsTests(unittest.TestCase):
         self.assertEqual(max(value for _, value in points), 80.0)
         self.assertEqual(points[0], (0.0, 10.0))
         self.assertAlmostEqual(points[1][0], 0.1)
+
+
+class LargeLogTests(unittest.TestCase):
+    """Logs are read as a stream with bounded memory (see EXACT_FRAME_LIMIT)."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.path = Path(self.directory.name) / "log.csv"
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def write(self, frame_times: list[float]) -> None:
+        self.path.write_text(mangohud_log(frame_times), encoding="utf-8")
+
+    def test_streamed_file_matches_parsed_text(self):
+        times = [10.0, 12.5, 9.0, 40.0, 11.0] * 40
+        self.write(times)
+        streamed = read_mangohud_log(self.path)
+        parsed = parse_mangohud_log(mangohud_log(times))
+        self.assertEqual(streamed.frame_times, parsed.frame_times)
+        self.assertEqual(streamed.elapsed, parsed.elapsed)
+        self.assertEqual(summarize_frames(streamed), summarize_frames(parsed))
+        self.assertEqual(chart_points(streamed), chart_points(parsed))
+
+    def test_long_log_is_aggregated_in_bounded_memory(self):
+        times = [10.0] * 4000 + [20.0] * 40 + [50.0] * 5
+        exact = summarize_frames(parse_mangohud_log(mangohud_log(times)))
+        self.write(times)
+        with patch("proton_launcher.performance.EXACT_FRAME_LIMIT", 500):
+            log = read_mangohud_log(self.path)
+            summary = summarize_frames(log)
+            points = chart_points(log, max_points=100)
+        # Individual frames are no longer kept once the limit is passed.
+        self.assertLessEqual(len(log.frame_times), 500)
+        self.assertLessEqual(len(log.elapsed), 500)
+        self.assertEqual(summary.frames, exact.frames)
+        self.assertAlmostEqual(summary.avg_fps, exact.avg_fps, places=6)
+        self.assertAlmostEqual(summary.duration, exact.duration, places=6)
+        self.assertEqual(summary.max_frame_time, 50.0)
+        for name in ("low_1_fps", "low_01_fps", "median_frame_time"):
+            self.assertAlmostEqual(
+                getattr(summary, name), getattr(exact, name), delta=0.01 * 100
+            )
+        self.assertEqual(summary.spikes, exact.spikes)
+        self.assertLessEqual(len(points), 100)
+        self.assertGreater(len(points), 25)
+        self.assertEqual(max(value for _, value in points), 50.0)
+        self.assertEqual(points[0][0], 0.0)
+        self.assertAlmostEqual(points[-1][0], exact.duration, delta=2.0)
+        xs = [x for x, _ in points]
+        self.assertEqual(xs, sorted(xs))
+
+    def test_rows_past_the_limit_are_not_read(self):
+        self.write([10.0] * 300)
+        with patch("proton_launcher.performance.MAX_LOG_ROWS", 100):
+            log = read_mangohud_log(self.path)
+        self.assertTrue(log.truncated)
+        self.assertEqual(len(log.frame_times), 100)
+        self.assertTrue(summarize_frames(log).truncated)
+        self.assertFalse(read_mangohud_log(self.path).truncated)
+
+    def test_overlong_line_is_skipped_without_loading_it(self):
+        text = mangohud_log([10.0])
+        text += "9" * 1_000_000 + "\n" + frame_row(12.0, 22_000_000)
+        self.path.write_text(text, encoding="utf-8")
+        with patch("proton_launcher.performance.MAX_LINE_LENGTH", 4096):
+            log = read_mangohud_log(self.path)
+        self.assertEqual(log.frame_times, [10.0, 12.0])
+
+
+class SampleRangeTests(unittest.TestCase):
+    def test_chart_uses_elapsed_column_for_time(self):
+        # Three frames, a 60 s pause in logging, then two more frames.
+        text = "os,cpu,gpu\nLinux,CPU,GPU\nfps,frametime,elapsed\n"
+        text += "62.5,16,16000000\n62.5,16,32000000\n62.5,16,48000000\n"
+        text += "62.5,16,60048000000\n62.5,16,60064000000\n"
+        points = chart_points(parse_mangohud_log(text))
+        self.assertEqual(len(points), 5)
+        self.assertAlmostEqual(points[0][0], 0.0)
+        self.assertAlmostEqual(points[2][0], 0.032)
+        self.assertAlmostEqual(points[3][0], 60.032)
+        self.assertAlmostEqual(points[4][0], 60.048)
+
+    def test_chart_falls_back_to_frame_times_without_monotonic_elapsed(self):
+        log = FrameLog(frame_times=[10.0, 10.0, 10.0], elapsed=[0.01, 0.005, 0.03])
+        self.assertEqual([x for x, _ in chart_points(log)], [0.0, 0.01, 0.02])
+
+    def test_out_of_range_frame_times_are_rejected(self):
+        text = mangohud_log([10.0])
+        text += frame_row(1e300, 30_000_000) + frame_row(2e6, 40_000_000)
+        text += frame_row(12.0, 52_000_000)
+        log = parse_mangohud_log(text)
+        self.assertEqual(log.frame_times, [10.0, 12.0])
+        summary = summarize_frames(log)
+        self.assertEqual(summary.frames, 2)
+        self.assertEqual(summary.max_frame_time, 12.0)
+        self.assertEqual(len(chart_points(log)), 2)
+        # Without a frametime column a near-zero FPS gives a huge frame time.
+        fps_only = "os,cpu\nLinux,CPU\nfps,elapsed\n1e-7,1000\n50,21000000\n"
+        self.assertEqual(parse_mangohud_log(fps_only).frame_times, [20.0])
+
+    def test_negative_elapsed_row_is_rejected(self):
+        text = mangohud_log([10.0]) + frame_row(12.0, -5)
+        self.assertEqual(parse_mangohud_log(text).frame_times, [10.0])
 
 
 class EnvironmentTests(unittest.TestCase):

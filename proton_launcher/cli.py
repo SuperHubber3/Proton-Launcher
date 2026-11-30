@@ -159,6 +159,34 @@ def short_reference(game: GameEntry, games: list[GameEntry]) -> str:
     return short if len(same) <= 1 else game.key
 
 
+def refers_to(reference: str, game: GameEntry, games: list[GameEntry]) -> bool:
+    """Whether a stored ``--launch`` reference means ``game``.
+
+    True when ``reference`` resolves to ``game``, and also when it is a Steam
+    reference that became ambiguous: ``steam:APPID`` written while only one
+    Steam root had the app, or a full key whose root is no longer detected,
+    once another root has the same app. Such a reference may mean ``game``,
+    and it no longer launches anything as it is.
+    """
+    wanted = reference.strip()
+    if wanted == game.key:
+        return True
+    try:
+        return resolve_game(games, wanted) is game
+    except ValueError:
+        pass
+    if not game.source.is_steam or any(other.key == wanted for other in games):
+        return False
+    source, separator, rest = wanted.partition(":")
+    app_id_text = rest.rsplit(":", 1)[-1]
+    return (
+        bool(separator)
+        and source.casefold() == game.source.value
+        and app_id_text.isdigit()
+        and int(app_id_text) == game.app_id
+    )
+
+
 def resolve_game(games: list[GameEntry], reference: str) -> GameEntry:
     wanted = reference.strip()
     if not wanted:

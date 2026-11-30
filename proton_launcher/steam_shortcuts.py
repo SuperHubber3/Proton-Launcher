@@ -692,22 +692,38 @@ def add_or_update_shortcut(
     spec: ShortcutSpec,
     images: Mapping[str, Path] | None = None,
     is_running: Callable[[Path], bool] = steam_is_running,
+    same_game: Callable[[str], bool] | None = None,
 ) -> ShortcutResult:
-    """Add the shortcut, or update the one that launches the same game+profile."""
+    """Add the shortcut, or update the one that launches the same game+profile.
+
+    A shortcut with exactly ``spec.reference`` is the same one. Failing that,
+    ``same_game`` can accept other references to the game, such as the short
+    ``steam:APPID`` that older versions stored, so updating rewrites that
+    shortcut with the new reference instead of adding a second one.
+    """
     _ensure_stopped(user.steam_root, is_running)
     document = load_shortcuts(user.shortcuts_path)
     shortcuts = _shortcut_map(document)
     entries = list(shortcuts.values())
+    launches = [
+        (entry, _launch_arguments(str(_field(entry, "LaunchOptions"))))
+        for entry in entries
+        if is_launcher_shortcut(entry)
+    ]
+    same_profile = [
+        (entry, reference)
+        for entry, (reference, profile) in launches
+        if profile == spec.profile_id
+    ]
     existing = next(
-        (
-            entry
-            for entry in entries
-            if is_launcher_shortcut(entry)
-            and _launch_arguments(str(_field(entry, "LaunchOptions")))
-            == (spec.reference, spec.profile_id)
-        ),
+        (entry for entry, reference in same_profile if reference == spec.reference),
         None,
     )
+    if existing is None and same_game is not None:
+        existing = next(
+            (entry for entry, reference in same_profile if same_game(reference)),
+            None,
+        )
     created = existing is None
     app_id = _entry_app_id(existing) if existing is not None else None
     if app_id is None:

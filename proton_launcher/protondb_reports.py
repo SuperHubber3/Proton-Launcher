@@ -15,6 +15,7 @@ Only the public Steam app ID is sent to ProtonDB.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -557,6 +558,9 @@ def http_get(url: str, timeout: float = FETCH_TIMEOUT_SECONDS) -> bytes:
         raise FetchError(f"ProtonDB could not be reached: {exc.reason}") from exc
     except (OSError, TimeoutError) as exc:
         raise FetchError(f"ProtonDB could not be reached: {exc}") from exc
+    except http.client.HTTPException as exc:
+        # IncompleteRead and friends: the body was cut off or malformed.
+        raise FetchError(f"ProtonDB sent an incomplete response: {exc!r}") from exc
     if len(data) > MAX_RESPONSE_BYTES:
         raise FetchError("ProtonDB sent an unexpectedly large response")
     return data

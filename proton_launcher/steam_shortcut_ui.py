@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from .artwork import game_artwork
-from .cli import short_reference
+from .cli import refers_to
 from .custom_artwork import KINDS
 from .steam_accounts import steam_is_running
 from .steam_shortcuts import (
@@ -241,17 +241,20 @@ class SteamShortcutActions(QObject):
         user = self.choose_user(TITLE_ADD)
         if user is None:
             return
-        spec = build_spec(
-            shortcut_name(game.name, profile.name),
-            short_reference(game, window.games),
-            profile.id,
-        )
+        # The full key stays unambiguous when another Steam root gets the same
+        # app; a short "steam:APPID" from older versions is updated in place.
+        spec = build_spec(shortcut_name(game.name, profile.name), game.key, profile.id)
+        games = list(window.games)
         images = {kind: path for kind in KINDS if (path := game_artwork(game, kind))}
 
         def add() -> None:
             try:
                 result = add_or_update_shortcut(
-                    user, spec, images, is_running=self.is_running
+                    user,
+                    spec,
+                    images,
+                    is_running=self.is_running,
+                    same_game=lambda reference: refers_to(reference, game, games),
                 )
             except (ShortcutError, OSError, ValueError) as error:
                 QMessageBox.warning(window, TITLE_ADD, str(error))
@@ -288,11 +291,10 @@ class SteamShortcutActions(QObject):
             )
             return
         game = window.current_game()
-        reference = short_reference(game, window.games) if game else None
         preselected = {
             shortcut.app_id
             for shortcut in shortcuts
-            if game is not None and shortcut.reference in {reference, game.key}
+            if game is not None and refers_to(shortcut.reference, game, window.games)
         }
         dialog = RemoveShortcutsDialog(shortcuts, preselected, window)
         if dialog.exec() != QDialog.Accepted:

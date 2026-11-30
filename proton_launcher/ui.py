@@ -3367,7 +3367,20 @@ class MainWindow(QMainWindow):
             list(self.protons),
             proton_error,
             self.sessions.records_dir,
+            self._launched_profile,
         )
+
+    def _launched_profile(
+        self, game_key: str, session_id: str
+    ) -> tuple[str, str] | None:
+        """The (ID, name) of the profile a session was launched with, from the
+        launch history. Runs on the diagnostics worker; the history locks."""
+        history = self.launch_history.tracker.history
+        record = next(
+            (item for item in history.load(game_key) if item.session_id == session_id),
+            None,
+        )
+        return (record.profile_id, record.profile_name) if record else None
 
     def diagnostics_apply_profile_values(
         self, game_key: str, profile_id: str, values: dict[str, object]
@@ -3395,11 +3408,18 @@ class MainWindow(QMainWindow):
         return self.configure_runtime_options(tab)
 
     def diagnostics_run_winetricks(
-        self, game_key: str, profile_id: str, verbs: list[str]
+        self, game_key: str, profile_id: str, verbs: list[str], prefix: str = ""
     ) -> None:
         self._diagnosed_game(game_key, profile_id)
-        game, profile, prefix = self._tool_context()
-        spec = build_winetricks_spec(profile.proton_path, prefix, list(verbs))
+        game, profile, target = self._tool_context()
+        if prefix and Path(prefix).resolve(strict=False) != target.resolve(
+            strict=False
+        ):
+            raise ValueError(
+                f"The fix was found for the prefix {prefix}, but the profile uses "
+                f"{target} now. Run the checks again."
+            )
+        spec = build_winetricks_spec(profile.proton_path, target, list(verbs))
         self._start_tool_session(game, spec, "Winetricks " + " ".join(verbs))
 
     # Mod managers.

@@ -13,6 +13,7 @@ import json
 import os
 import re
 import resource
+import shlex
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -182,7 +183,7 @@ def resolve_mount_path(path: Path) -> str:
 
 
 def remount_exec_command(mount_point: str) -> str:
-    return f"sudo mount -o remount,exec '{mount_point}'"
+    return shlex.join(["sudo", "mount", "-o", "remount,exec", mount_point])
 
 
 def _filesystem_result(
@@ -324,27 +325,50 @@ def check_filesystems(
 MAP_COUNT_MINIMUM = 1_048_576
 # SteamOS's value; Fedora, Ubuntu and Arch ship 1048576.
 MAP_COUNT_RECOMMENDED = 2_147_483_642
-SYSCTL_FILE = "/etc/sysctl.d/80-gamecompatibility.conf"
+# Drop-ins named after the launcher, so the copyable commands below never
+# replace a file that some other package or the user wrote.
+SYSCTL_FILE = "/etc/sysctl.d/80-proton-launcher.conf"
 NOFILE_ESYNC_MINIMUM = 524_288
 NOFILE_CONFIG_FILES = (
-    "/etc/systemd/system.conf.d/90-nofile.conf",
-    "/etc/systemd/user.conf.d/90-nofile.conf",
+    "/etc/systemd/system.conf.d/proton-launcher-nofile.conf",
+    "/etc/systemd/user.conf.d/proton-launcher-nofile.conf",
 )
 
 
-def map_count_command(value: int = MAP_COUNT_RECOMMENDED) -> str:
-    return (
-        f"echo 'vm.max_map_count = {value}' | sudo tee {SYSCTL_FILE} "
-        f"&& sudo sysctl -p {SYSCTL_FILE}"
+def _root_script(script: str) -> str:
+    # One sh -c argument, so the command also works when pasted into fish.
+    return "sudo sh -c " + shlex.quote(script)
+
+
+def map_count_command(
+    value: int = MAP_COUNT_RECOMMENDED, path: str = SYSCTL_FILE
+) -> str:
+    """Write ``path`` and apply it; an existing file is left alone and the
+    command prints the line to add to it instead."""
+    setting = f"vm.max_map_count = {value}"
+    return _root_script(
+        f"f={shlex.quote(path)}; "
+        'if [ -e "$f" ]; then '
+        f'echo "$f already exists; add this line to it, then run sysctl -p $f: '
+        f'{setting}" >&2; exit 1; fi; '
+        f'echo "{setting}" > "$f" && sysctl -p "$f"'
     )
 
 
-def nofile_command(limit: int = NOFILE_ESYNC_MINIMUM) -> str:
-    directories = " ".join(str(Path(path).parent) for path in NOFILE_CONFIG_FILES)
-    return (
-        f"sudo mkdir -p {directories} && printf '[Manager]\\n"
-        f"DefaultLimitNOFILE=1024:{limit}\\n' | sudo tee "
-        + " ".join(NOFILE_CONFIG_FILES)
+def nofile_command(
+    limit: int = NOFILE_ESYNC_MINIMUM, paths: Iterable[str] = NOFILE_CONFIG_FILES
+) -> str:
+    """Write each systemd drop-in in ``paths``; existing files are left alone
+    and the command prints the setting to add to them instead."""
+    setting = f"DefaultLimitNOFILE=1024:{limit}"
+    files = " ".join(shlex.quote(path) for path in paths)
+    return _root_script(
+        f"status=0; for f in {files}; do "
+        'if [ -e "$f" ]; then '
+        f'echo "$f already exists; add under [Manager]: {setting}" >&2; status=1; '
+        'else mkdir -p "${f%/*}" && '
+        f'printf "[Manager]\\n{setting}\\n" > "$f" || status=1; fi; '
+        "done; exit $status"
     )
 
 

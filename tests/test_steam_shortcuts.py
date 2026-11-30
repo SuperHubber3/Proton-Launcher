@@ -11,7 +11,8 @@ from unittest.mock import patch
 import vdf
 
 from proton_launcher import steam_shortcuts
-from proton_launcher.models import GameSource
+from proton_launcher.cli import refers_to
+from proton_launcher.models import GameEntry, GameSource
 from proton_launcher.steam import discover_games, parse_shortcuts
 from proton_launcher.steam_shortcuts import (
     BACKUPS_KEPT,
@@ -202,6 +203,68 @@ class SteamShortcutTests(unittest.TestCase):
         modded = build_spec("Hades (Modded)", "heroic-epic:Hades", "p2", COMMAND)
         self.assertTrue(self.add(modded).created)
         self.assertEqual(len(self.entries()), 4)
+
+    def test_update_finds_a_legacy_reference_to_the_same_game(self):
+        legacy_spec = build_spec("Portal", "steam:400", "default", COMMAND)
+        first = self.add(legacy_spec)
+        full_key = f"steam:{self.root}:400"
+        current = build_spec("Portal", full_key, "default", COMMAND)
+
+        def same_game(reference: str) -> bool:
+            return reference in {full_key, "steam:400"}
+
+        second = add_or_update_shortcut(
+            self.user, current, {}, is_running=_never_running, same_game=same_game
+        )
+        self.assertFalse(second.created)
+        self.assertEqual(second.app_id, first.app_id)
+        ours = [entry for entry in self.entries() if is_launcher_shortcut(entry)]
+        self.assertEqual(len(ours), 1)
+        self.assertEqual(
+            steam_shortcuts._launch_arguments(ours[0]["LaunchOptions"]),
+            (full_key, "default"),
+        )
+        # Without the hint only the exact reference matches, as before.
+        other = build_spec("Portal 2", "steam:/elsewhere:400", "default", COMMAND)
+        self.assertTrue(self.add(other).created)
+
+    def test_exact_reference_wins_over_a_legacy_one(self):
+        self.add(build_spec("Legacy", "steam:400", "default", COMMAND))
+        full_key = f"steam:{self.root}:400"
+        exact = self.add(build_spec("Exact", full_key, "default", COMMAND))
+        result = add_or_update_shortcut(
+            self.user,
+            build_spec("Renamed", full_key, "default", COMMAND),
+            {},
+            is_running=_never_running,
+            same_game=lambda reference: reference in {full_key, "steam:400"},
+        )
+        self.assertEqual(result.app_id, exact.app_id)
+        names = [entry["AppName"] for entry in self.entries()]
+        self.assertEqual(names[-2:], ["Legacy", "Renamed"])
+
+    def test_references_to_a_game_in_two_steam_roots(self):
+        first = GameEntry(GameSource.STEAM, 400, "Portal", self.root, self.root)
+        other_root = self.tmp / "Other Steam"
+        second = GameEntry(GameSource.STEAM, 400, "Portal", other_root, other_root)
+        games = [first, second]
+        # The full key names exactly one of them.
+        self.assertTrue(refers_to(first.key, first, games))
+        self.assertFalse(refers_to(first.key, second, games))
+        # A short reference written before the second root appeared is
+        # ambiguous now; it may be either, so updating either reuses it.
+        self.assertTrue(refers_to("steam:400", first, games))
+        self.assertTrue(refers_to("steam:400", second, games))
+        self.assertTrue(refers_to("steam:400", first, [first]))
+        self.assertFalse(refers_to("steam:401", first, games))
+        self.assertFalse(refers_to("shortcut:400", first, games))
+        # A full key whose Steam root moved still means the game when unique.
+        self.assertTrue(refers_to("steam:/moved/Steam:400", first, [first]))
+        custom = GameEntry(
+            GameSource.CUSTOM, 7, "Tool", self.root, self.root, external_id="abc"
+        )
+        self.assertTrue(refers_to("custom:abc", custom, [custom]))
+        self.assertFalse(refers_to("custom:other", custom, [custom]))
 
     def test_update_keeps_fields_steam_added(self):
         result = self.add()

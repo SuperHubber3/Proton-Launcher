@@ -30,7 +30,8 @@ class FixKind(StrEnum):
     # Open Settings on ``target`` (a tab name).
     SETTINGS = "settings"
     PROTON_BUILDS = "proton_builds"
-    # Install ``verbs`` into the profile's prefix with Winetricks.
+    # Install ``verbs`` into the profile's prefix with Winetricks; ``target``,
+    # when set, is the prefix the fix was found for.
     WINETRICKS = "winetricks"
     # Put ``text`` (usually a command the user runs) on the clipboard.
     COPY = "copy"
@@ -59,7 +60,7 @@ class FixAction:
     label: str
     # PROFILE: (field, value) pairs.
     values: tuple[tuple[str, object], ...] = ()
-    # RUNTIME_OPTIONS and SETTINGS: the tab to open.
+    # RUNTIME_OPTIONS and SETTINGS: the tab to open. WINETRICKS: the prefix.
     target: str = ""
     # WINETRICKS: verbs to install.
     verbs: tuple[str, ...] = ()
@@ -88,9 +89,16 @@ class FixAction:
         return cls(FixKind.PROTON_BUILDS, label)
 
     @classmethod
-    def winetricks(cls, verbs: tuple[str, ...] | list[str]) -> FixAction:
+    def winetricks(
+        cls, verbs: tuple[str, ...] | list[str], prefix: str = ""
+    ) -> FixAction:
         verbs = tuple(verbs)
-        return cls(FixKind.WINETRICKS, "Install " + ", ".join(verbs), verbs=verbs)
+        return cls(
+            FixKind.WINETRICKS,
+            "Install " + ", ".join(verbs),
+            target=prefix,
+            verbs=verbs,
+        )
 
     @classmethod
     def copy(cls, label: str, text: str) -> FixAction:

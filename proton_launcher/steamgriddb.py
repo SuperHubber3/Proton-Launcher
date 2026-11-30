@@ -3,8 +3,9 @@
 
 Requests carry the user's API key as ``Authorization: Bearer <key>`` and only
 the game name or Steam app ID being looked up. Image files and thumbnails come
-from the URLs in the responses and are fetched without the key. Every call
-blocks; run it off the GUI thread.
+from the URLs in the responses and are fetched without the key. Redirects
+must stay on https, and the key is dropped when one leaves the API's origin.
+Every call blocks; run it off the GUI thread.
 
 Response envelope (openapi.yml 2.10.0): ``{"success": true, "data": ...}``,
 or ``{"success": false, "errors": [...]}`` with HTTP 401 for a missing or
@@ -99,12 +100,41 @@ Transport = Callable[
 ]
 
 
+def _origin(url: str) -> tuple[str, str, int | None]:
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    port = parts.port or {"http": 80, "https": 443}.get(scheme)
+    return scheme, (parts.hostname or "").lower(), port
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow https redirects only; keep the key on the original origin.
+
+    urllib's own handler copies every request header, ``Authorization``
+    included, into the redirected request, whatever host it points to.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme.lower() != "https":
+            fp.close()
+            raise SteamGridDBError(
+                "SteamGridDB redirected to an address that is not https"
+            )
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _origin(newurl) != _origin(req.full_url):
+            for name in [key for key in new.headers if key.lower() == "authorization"]:
+                del new.headers[name]
+            new.unredirected_hdrs.pop("Authorization", None)
+        return new
+
+
 def urllib_transport(
     url: str, headers: Mapping[str, str], timeout: float, limit: int
 ) -> tuple[int, bytes, Mapping[str, str]]:
     request = urllib.request.Request(url, headers=dict(headers))
+    opener = urllib.request.build_opener(SafeRedirectHandler)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             return response.status, response.read(limit + 1), dict(response.headers)
     except urllib.error.HTTPError as error:
         try:

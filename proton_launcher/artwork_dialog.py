@@ -202,6 +202,11 @@ class SteamGridDBDialog(QDialog):
         self.pool.start(_Task(ticket, function, self.signals))
         return ticket
 
+    def _cancel(self, *channels: str) -> None:
+        """Ignore the outstanding results of ``channels``."""
+        for channel in channels:
+            self._tickets.pop(channel, None)
+
     def _finished(self, ticket: int, result: Any) -> None:
         handler = self._handlers.pop(ticket, None)
         if handler is None:
@@ -252,6 +257,9 @@ class SteamGridDBDialog(QDialog):
         self._start("search", lambda: self.client.search(term), self._show_games)
 
     def _show_games(self, games: list[SGDBGame]) -> None:
+        # Images and a download asked for under the old game list no longer
+        # belong to what the dialog shows.
+        self._cancel("images", "download")
         self.search_button.setEnabled(True)
         self.game_combo.blockSignals(True)
         self.game_combo.clear()
@@ -269,6 +277,7 @@ class SteamGridDBDialog(QDialog):
 
     def _game_selected(self, *_args) -> None:
         game_id = self.game_combo.currentData()
+        self._cancel("images", "download")
         self.images.clear()
         self._update_buttons()
         if game_id is None:
