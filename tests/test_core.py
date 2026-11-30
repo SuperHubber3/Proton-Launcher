@@ -377,14 +377,14 @@ class CoreTests(unittest.TestCase):
             "catalog": {"games": {"122174": {"id": "122174", "titleId": "112621"}}},
             "installedApps": {},
             "trainerFeedbackRequests": {
-                r"ß:CuStOm:122174_z:\home\zenny\games\big walk\big walk.exe:1779869447": []
+                r"ß:CuStOm:122174_z:\home\user\games\big walk\big walk.exe:1779869447": []
             },
         }
 
         mapping = find_custom_mapping(
             state,
             executable,
-            r"Z:\home\zenny\games\big walk\big walk.exe",
+            r"Z:\home\user\games\big walk\big walk.exe",
         )
 
         self.assertEqual(

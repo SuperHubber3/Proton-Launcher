@@ -715,7 +715,7 @@ def build_steam_launch_spec(
         )
     # A Flatpak or Snap library must be handed to that client, not a native one.
     program, *client_arguments = steam_client_command(game.steam_root)
-    found = Path(program).is_file() if "/" in program else shutil.which(program)
+    found = shutil.which(program) or ("/" in program and Path(program).is_file())
     if not found:
         raise ValueError("Could not find the Steam client executable")
     working = (
