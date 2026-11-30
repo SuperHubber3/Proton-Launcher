@@ -34,9 +34,13 @@ STEAM_APP_ID_VARIABLE = "PL_WEMOD_STEAM_APP_ID"
 GAME_WRAPPER_VARIABLE = "PL_GAME_WRAPPER_ARGUMENTS"
 GAME_ENVIRONMENT_VARIABLE = "PL_GAME_ONLY_ENVIRONMENT"
 DISPLAY_NOTICE_VARIABLE = "PL_WEMOD_DISPLAY_NOTICE"
-STEAM_RETRY_HELPER = (
-    Path(__file__).resolve().parent.parent / "helpers" / "steam-retry-helper.exe"
-)
+# An installed package carries helpers/ inside itself; a checkout keeps it
+# beside the package. This file also runs as a script, so it cannot import
+# proton_launcher.resources.
+_HELPERS = Path(__file__).resolve().parent / "helpers"
+if not _HELPERS.is_dir():
+    _HELPERS = Path(__file__).resolve().parent.parent / "helpers"
+STEAM_RETRY_HELPER = _HELPERS / "steam-retry-helper.exe"
 STEAM_RETRY_MARKER = ".proton-launcher-steam-retry"
 # Proton forces its built-in steam.exe for every title except Locoland. Use
 # that exception while WeMod starts the retry helper, then let the helper set
@@ -144,7 +148,7 @@ def _wine_paths(path: Path, prefix: Path) -> list[str]:
         try:
             root = mapping.resolve(strict=True)
             relative = host.relative_to(root)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             continue
         mappings.append((len(root.parts), mapping.name[0].upper(), relative))
     if not mappings:

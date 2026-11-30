@@ -124,6 +124,31 @@ class GpuEnvironmentTests(unittest.TestCase):
             },
         )
 
+    def test_identical_nvidia_gpus_select_by_pci_through_device_select(self):
+        first = GpuDevice("0000:01:00.0", "10de", "2684", "nvidia", "RTX", True)
+        second = GpuDevice("0000:02:00.0", "10de", "2684", "nvidia", "RTX")
+        with tempfile.TemporaryDirectory() as directory:
+            layers = Path(directory)
+            with patch.object(gpu_module, "VULKAN_IMPLICIT_LAYER_DIRS", (layers,)):
+                with self.assertRaisesRegex(ValueError, "device-select"):
+                    gpu_environment(second, [first, second])
+                self.assertFalse(gpu_module.nvidia_selectable(second, [first, second]))
+                (layers / "VkLayer_MESA_device_select.json").write_text("{}")
+                environment = gpu_environment(second, [first, second])
+        self.assertEqual(
+            environment,
+            {
+                "__GLX_VENDOR_LIBRARY_NAME": "nvidia",
+                "__VK_LAYER_NV_optimus": "NVIDIA_only",
+                "__NV_PRIME_RENDER_OFFLOAD": "1",
+                "DRI_PRIME": "pci-0000_02_00_0",
+                "MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE": "1",
+                "VK_LOADER_DRIVERS_SELECT": "*nvidia*",
+            },
+        )
+        self.assertTrue(gpu_module.nvidia_vulkan_only(second, [first, second]))
+        self.assertFalse(gpu_module.nvidia_vulkan_only(NVIDIA, [AMD_IGPU, NVIDIA]))
+
     def test_identical_mesa_gpus_select_by_pci_path_only(self):
         first = GpuDevice("0000:03:00.0", "1002", "744c", "amdgpu", "AMD")
         second = GpuDevice("0000:08:00.0", "1002", "744c", "amdgpu", "AMD")

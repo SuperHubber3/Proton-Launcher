@@ -28,6 +28,7 @@ from proton_launcher.prefix_tools import (
     build_wineserver_kill_spec,
     build_winetricks_spec,
     parse_verbs,
+    wine_dll_path,
 )
 from proton_launcher.profile_transfer import export_profile, import_profile
 from proton_launcher.profiles import ConfigStore, ConfigValidator, default_config
@@ -35,6 +36,8 @@ from proton_launcher.runner import build_launch_spec
 from proton_launcher.sessions import SessionKind, SessionManager
 from proton_launcher.steam_accounts import (
     default_pid_file,
+    default_registry_path,
+    steam_client_command,
     steam_is_running,
     steam_sandbox,
 )
@@ -356,6 +359,35 @@ class PrefixToolTests(TempTest):
         self.assertEqual(spec.program, str(self.wine_bin / "wineserver"))
         self.assertEqual(spec.arguments, ["-k"])
 
+    def test_wine_dll_path_matches_current_proton_layout(self):
+        files = self.wine_bin.parent
+        (files / "lib" / "vkd3d").mkdir()
+        spec = build_wineserver_kill_spec(self.proton, self.prefix)
+        self.assertEqual(
+            spec.environment["WINEDLLPATH"],
+            f"{files / 'lib' / 'vkd3d'}:{files / 'lib' / 'wine'}",
+        )
+
+    def test_wine_dll_path_matches_split_lib64_layout(self):
+        files = self.wine_bin.parent
+        for directory in ("lib64/wine", "lib64/vkd3d", "lib/vkd3d"):
+            (files / directory).mkdir(parents=True)
+        self.assertEqual(
+            wine_dll_path(self.wine_bin),
+            [
+                files / "lib64" / "vkd3d",
+                files / "lib" / "vkd3d",
+                files / "lib64" / "wine",
+                files / "lib" / "wine",
+            ],
+        )
+        (files / "lib" / "wine").rmdir()
+        (files / "lib64" / "wine").rmdir()
+        (files / "lib" / "vkd3d").rmdir()
+        (files / "lib64" / "vkd3d").rmdir()
+        spec = build_wineserver_kill_spec(self.proton, self.prefix)
+        self.assertNotIn("WINEDLLPATH", spec.environment)
+
     def test_verbs_are_validated(self):
         self.assertEqual(parse_verbs("vcrun2022  win10"), ["vcrun2022", "win10"])
         with self.assertRaises(ValueError):
@@ -413,6 +445,25 @@ class ProfileTransferTests(TempTest):
         self.assertEqual(imported.gpu_device, "")
         self.assertTrue(imported.dlss_upgrade)
         self.assertEqual(imported.arguments, "-dx12")
+
+    def test_export_names_a_symlinked_proton_build(self):
+        game = steam_game(self.tmp, 42, "Game")
+        real_root = self.tmp / "real" / "GE-Proton9-20"
+        real_root.mkdir(parents=True)
+        (real_root / "proton").touch()
+        tools = self.tmp / "compatibilitytools.d"
+        tools.mkdir()
+        (tools / "GE-Proton9-20").symlink_to(real_root, target_is_directory=True)
+        launcher = tools / "GE-Proton9-20" / "proton"
+        proton = ProtonInstallation(
+            "GE-Proton9-20", launcher, tools / "GE-Proton9-20", "custom"
+        )
+        for saved in (str(launcher), str(real_root / "proton")):
+            profile = LaunchProfile(
+                "id", "P", game.key, saved, use_default_proton=False
+            )
+            document = export_profile(profile, game, [proton])
+            self.assertEqual(document["proton_name"], "GE-Proton9-20")
 
     def test_missing_proton_falls_back_to_default_with_a_note(self):
         game = steam_game(self.tmp, 42, "Game")
@@ -583,6 +634,52 @@ class SteamSandboxTests(TempTest):
             )
             self.assertEqual(default_pid_file(None), self.tmp / ".steam/steam.pid")
 
+    def test_registry_path_follows_the_sandbox(self):
+        with patch("proton_launcher.steam_accounts.Path.home", return_value=self.tmp):
+            flatpak = self.tmp / ".var/app/com.valvesoftware.Steam/data/Steam"
+            snap = self.tmp / "snap/steam/common/.steam/root"
+            self.assertEqual(
+                default_registry_path(flatpak),
+                self.tmp / ".var/app/com.valvesoftware.Steam/.steam/registry.vdf",
+            )
+            self.assertEqual(
+                default_registry_path(snap),
+                self.tmp / "snap/steam/common/.steam/registry.vdf",
+            )
+            self.assertEqual(
+                default_registry_path(self.tmp / ".local/share/Steam"),
+                self.tmp / ".steam/registry.vdf",
+            )
+            self.assertEqual(default_registry_path(), self.tmp / ".steam/registry.vdf")
+
+    def test_client_command_follows_the_sandbox(self):
+        native = self.tmp / ".local/share/Steam"
+        with patch("proton_launcher.steam_accounts.Path.home", return_value=self.tmp):
+            self.assertEqual(
+                steam_client_command(
+                    self.tmp / ".var/app/com.valvesoftware.Steam/data/Steam"
+                ),
+                ["flatpak", "run", "com.valvesoftware.Steam"],
+            )
+            self.assertEqual(
+                steam_client_command(self.tmp / "snap/steam/common/.steam/root"),
+                ["snap", "run", "steam"],
+            )
+            with patch(
+                "proton_launcher.steam_accounts.shutil.which",
+                return_value="/usr/bin/steam",
+            ):
+                self.assertEqual(steam_client_command(native), ["/usr/bin/steam"])
+            with patch(
+                "proton_launcher.steam_accounts.shutil.which", return_value=None
+            ):
+                self.assertEqual(steam_client_command(native), ["steam"])
+                native.mkdir(parents=True)
+                (native / "steam.sh").touch()
+                self.assertEqual(
+                    steam_client_command(native), [str(native / "steam.sh")]
+                )
+
     def test_flatpak_client_does_not_count_for_native_steam(self):
         proc = self.tmp / "proc"
         entry = proc / "12"
@@ -718,12 +815,17 @@ class ReviewRegressionTests(TempTest):
             session_worker._wait_and_exec(payload, record)
         execute.assert_called_once_with({"program": "x"})
 
-    def test_one_of_several_nvidia_gpus_is_refused(self):
+    def test_one_of_several_nvidia_gpus_is_refused_without_device_select(self):
+        from proton_launcher import gpus
         from proton_launcher.gpus import GpuDevice, gpu_environment
 
         first = GpuDevice("0000:01:00.0", "10de", "2684", "nvidia", "RTX A")
         second = GpuDevice("0000:02:00.0", "10de", "2782", "nvidia", "RTX B")
-        with self.assertRaisesRegex(ValueError, "several NVIDIA GPUs"):
+        with (
+            tempfile.TemporaryDirectory() as empty,
+            patch.object(gpus, "VULKAN_IMPLICIT_LAYER_DIRS", (Path(empty),)),
+            self.assertRaisesRegex(ValueError, "several NVIDIA GPUs"),
+        ):
             gpu_environment(second, [first, second])
         self.assertEqual(
             gpu_environment(first, [first])["__GLX_VENDOR_LIBRARY_NAME"], "nvidia"

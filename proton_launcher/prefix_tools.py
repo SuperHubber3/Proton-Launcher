@@ -37,6 +37,22 @@ def proton_wine_directory(proton_launcher: str | Path) -> Path:
     raise ValueError(f"This Proton build has no bundled Wine: {root}")
 
 
+def wine_dll_path(wine_bin: Path) -> list[Path]:
+    """The WINEDLLPATH entries Proton's own script sets for this build.
+
+    Current builds keep everything in files/lib/{vkd3d,wine} (Wine finds the
+    x86_64-windows and i386-windows subfolders itself); older ones split
+    64-bit libraries into lib64/.
+    """
+    files = wine_bin.parent
+    return [
+        files / lib / name
+        for name in ("vkd3d", "wine")
+        for lib in ("lib64", "lib", "lib32")
+        if (files / lib / name).is_dir()
+    ]
+
+
 def winetricks_program(proton_launcher: str | Path = "") -> str:
     program = shutil.which("winetricks")
     if program:
@@ -71,11 +87,7 @@ def _wine_environment(proton_launcher: str | Path, prefix: Path) -> dict[str, st
             "WINE": str(wine_bin / "wine"),
             "WINELOADER": str(wine_bin / "wine"),
             "WINESERVER": str(wine_bin / "wineserver"),
-            "WINEDLLPATH": ":".join(
-                str(wine_bin.parent / "lib" / name / "wine")
-                for name in ("", "64", "32")
-                if (wine_bin.parent / "lib" / name / "wine").is_dir()
-            ),
+            "WINEDLLPATH": ":".join(str(path) for path in wine_dll_path(wine_bin)),
             "PATH": f"{wine_bin}:{environment.get('PATH', '')}",
             "WINEDEBUG": environment.get("WINEDEBUG", "-all"),
         }

@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -12,14 +13,15 @@ import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from .launch_hooks import record_hook
 from .models import LaunchSpec
 
 
-class SessionKind(str, Enum):
+class SessionKind(StrEnum):
     PRIMARY = "primary"
     FOLLOWUP = "followup"
     WEMOD = "wemod"
@@ -42,7 +44,17 @@ class SessionRecord:
     parent_id: str = ""
     started_at: float = 0.0
     ended_at: float = 0.0
+    # The game's exit code when the worker waited for it; negative = signal.
+    exit_code: int | None = None
     playtime_counted: bool = False
+    # Save backup after the game exits; see proton_launcher.exit_backups.
+    exit_backup: str = ""
+    exit_backup_message: str = ""
+    # Post-exit command (launch_hooks.py): "" none, "pending", "running",
+    # then "done", "failed", "timeout" or "skipped"; the hook is JSON.
+    post_exit: str = ""
+    post_exit_message: str = ""
+    post_exit_hook: str = ""
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> SessionRecord:
@@ -59,11 +71,67 @@ def state_root() -> Path:
     return base / "proton-launcher"
 
 
+# Used when XDG_RUNTIME_DIR is not set.
+FALLBACK_RUNTIME_PARENT = Path("/tmp")
+
+
+class RuntimeDirectoryError(OSError):
+    """The runtime directory could be controlled by another user."""
+
+
+def secure_directory(path: Path) -> Path:
+    """Create or check a directory that only the current user can use.
+
+    Session specs in the runtime directory are executed by the worker, so a
+    directory another local user created or can write to must not be used.
+    """
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    try:
+        # O_NOFOLLOW refuses a symlink; checking and fixing through the
+        # descriptor leaves no window to swap the directory in between.
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as error:
+        raise RuntimeDirectoryError(
+            f"{path} is not a directory (it may be a symlink): {error.strerror}. "
+            "Remove it so Proton Launcher can create its private runtime "
+            "directory, or set XDG_RUNTIME_DIR to a private directory"
+        ) from error
+    try:
+        info = os.fstat(descriptor)
+        if info.st_uid != os.getuid():
+            raise RuntimeDirectoryError(
+                f"{path} belongs to user ID {info.st_uid}, not to you; remove it "
+                "or set XDG_RUNTIME_DIR to a private directory"
+            )
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            # Directories from older versions were created with the umask.
+            # The owner check means nobody else created this one.
+            os.fchmod(descriptor, 0o700)
+    finally:
+        os.close(descriptor)
+    return path
+
+
 def runtime_root() -> Path:
-    base = Path(
-        os.environ.get("XDG_RUNTIME_DIR", f"/tmp/proton-launcher-{os.getuid()}")
-    )
-    return base / "proton-launcher"
+    """The private runtime directory, created and checked on every call."""
+    configured = os.environ.get("XDG_RUNTIME_DIR")
+    if configured:
+        base = Path(configured)
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    else:
+        # /tmp is shared and the name is predictable, so another user could
+        # create it first; secure_directory refuses such a directory.
+        base = secure_directory(
+            FALLBACK_RUNTIME_PARENT / f"proton-launcher-{os.getuid()}"
+        )
+    return secure_directory(base / "proton-launcher")
+
+
+def _lock_path(record_path: Path) -> Path:
+    return record_path.with_suffix(".lock")
 
 
 def merge_record_fields(path: Path, updates: dict[str, Any]) -> None:
@@ -73,12 +141,11 @@ def merge_record_fields(path: Path, updates: dict[str, Any]) -> None:
     different processes; whole-file rewrites would let one side erase the
     other's fields.
     """
-    lock_path = path.with_suffix(".lock")
-    with open(lock_path, "w", encoding="utf-8") as lock:
+    with open(_lock_path(path), "w", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             data = json.loads(path.read_text())
-        except (OSError, ValueError):
+        except OSError, ValueError:
             data = {}
         data.update(updates)
         fd, temporary = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
@@ -101,7 +168,7 @@ def process_start_ticks(pid: int) -> int:
         # its final ')' begins with state; starttime is field 22 overall.
         tail = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
         return int(tail[19])
-    except (OSError, ValueError, IndexError):
+    except OSError, ValueError, IndexError:
         return 0
 
 
@@ -111,7 +178,7 @@ class SessionManager:
         self.records_dir = self.root / "sessions"
         self.logs_dir = self.root / "logs"
         self.runtime_dir = runtime_root()
-        for directory in (self.records_dir, self.logs_dir, self.runtime_dir):
+        for directory in (self.records_dir, self.logs_dir):
             directory.mkdir(parents=True, exist_ok=True)
         self._children: dict[str, subprocess.Popen] = {}
         self._finished_records: set[Path] = set()
@@ -144,7 +211,7 @@ class SessionManager:
                 timeout=2,
             )
             return result.stdout.strip() in {"running", "degraded"}
-        except (OSError, subprocess.TimeoutExpired):
+        except OSError, subprocess.TimeoutExpired:
             return False
 
     def start(self, *args, **kwargs) -> SessionRecord:
@@ -166,7 +233,16 @@ class SessionManager:
         watch_any_prefix: bool = False,
         watch_session_id: str = "",
         steam_managed: bool = False,
+        exit_backup_config: str = "",
+        post_exit_hook: dict[str, Any] | None = None,
     ) -> SessionRecord:
+        """``exit_backup_config`` is the launcher's config file for a primary
+        session whose saves can be backed up when it ends; the worker reads
+        the game's backup settings from it then (see exit_backups).
+        ``post_exit_hook`` is a primary session's post-exit command from
+        launch_hooks.post_exit_payload; the worker runs it after the backup."""
+        if kind != SessionKind.PRIMARY:
+            post_exit_hook = None
         if watch_target and watch_any_prefix and not watch_session_id:
             raise ValueError("Prefix-free process watching requires a session ID")
         session_id = uuid.uuid4().hex
@@ -184,6 +260,11 @@ class SessionManager:
             log_path=str(log_path),
             phase="waiting" if watch_target else "starting",
             started_at=time.time(),
+            exit_backup=(
+                "pending" if exit_backup_config and kind == SessionKind.PRIMARY else ""
+            ),
+            post_exit="pending" if post_exit_hook else "",
+            post_exit_hook=record_hook(post_exit_hook) if post_exit_hook else "",
         )
         record_path = self._record_path(session_id)
         self._write_record(record)
@@ -208,11 +289,15 @@ class SessionManager:
                 else None
             ),
             "steam_managed": steam_managed,
+            # Lets the worker start the Steam request in its own scope.
+            "systemd": self.systemd_available,
             "prefix": str(prefix),
             # Primary sessions wait for the game instead of exec'ing it so the
             # worker can record when it ended, for playtime.
             "track_exit": kind == SessionKind.PRIMARY,
             "records_dir": str(self.records_dir),
+            "exit_backup_config": record.exit_backup and exit_backup_config,
+            "post_exit": post_exit_hook,
         }
         spec_path = self.runtime_dir / f"{session_id}.json"
         self._private_json(spec_path, payload)
@@ -271,12 +356,16 @@ class SessionManager:
         except Exception:
             spec_path.unlink(missing_ok=True)
             record_path.unlink(missing_ok=True)
+            _lock_path(record_path).unlink(missing_ok=True)
             raise
         return record
 
     ACTIVE_UNIT_STATES = frozenset(
         {"active", "activating", "deactivating", "reloading"}
     )
+    # Only these mean the unit ended. A unit systemd no longer knows reports
+    # LoadState=not-found with ActiveState=inactive.
+    ENDED_UNIT_STATES = frozenset({"inactive", "failed"})
 
     def active(self) -> list[SessionRecord]:
         with self._lock:
@@ -293,6 +382,23 @@ class SessionManager:
         try:
             merge_record_fields(
                 self._record_path(record.id), {"playtime_counted": True}
+            )
+        except OSError:
+            pass
+
+    def mark_exit_backup(
+        self, record: SessionRecord, status: str, message: str = ""
+    ) -> None:
+        """Record the after-exit backup's outcome; safe from any thread."""
+        record.exit_backup = status
+        record.exit_backup_message = message
+        path = self._record_path(record.id)
+        if not path.exists():
+            # Merging would create a record holding only these fields.
+            return
+        try:
+            merge_record_fields(
+                path, {"exit_backup": status, "exit_backup_message": message}
             )
         except OSError:
             pass
@@ -315,7 +421,7 @@ class SessionManager:
                 continue
             try:
                 record = SessionRecord.from_dict(json.loads(path.read_text()))
-            except (OSError, ValueError, TypeError):
+            except OSError, ValueError, TypeError:
                 continue
             if record.phase == "finished":
                 self._finished_records.add(path)
@@ -334,7 +440,12 @@ class SessionManager:
         result: list[SessionRecord] = []
         for path, record in pending:
             if record.backend == "systemd" and record.unit:
-                alive = unit_states.get(record.unit, "") in self.ACTIVE_UNIT_STATES
+                alive = self._unit_alive(unit_states, record.unit)
+                if alive is None:
+                    # systemctl did not answer: keep the record as it is until
+                    # a later poll can tell whether the unit ended.
+                    result.append(record)
+                    continue
             else:
                 alive = self._local_process_alive(record)
             if alive:
@@ -345,7 +456,7 @@ class SessionManager:
                 merge_record_fields(path, {"phase": "finished"})
                 try:
                     record = SessionRecord.from_dict(json.loads(path.read_text()))
-                except (OSError, ValueError, TypeError):
+                except OSError, ValueError, TypeError:
                     pass
                 self._finished_records.add(path)
                 self._queue_finished(record)
@@ -381,7 +492,8 @@ class SessionManager:
             pass
 
     @staticmethod
-    def _unit_states(units: list[str]) -> dict[str, str]:
+    def _unit_states(units: list[str]) -> dict[str, str] | None:
+        """ActiveState per unit, or None when systemctl could not be queried."""
         if not units:
             return {}
         try:
@@ -392,26 +504,39 @@ class SessionManager:
                 check=False,
                 timeout=3,
             )
-        except (OSError, subprocess.TimeoutExpired):
-            return {}
+        except OSError, subprocess.TimeoutExpired:
+            return None
+        if result.returncode:
+            return None
         states: dict[str, str] = {}
-        unit_id = ""
-        for line in result.stdout.splitlines():
-            if line.startswith("Id="):
-                unit_id = line.removeprefix("Id=").strip()
-            elif line.startswith("ActiveState=") and unit_id:
-                states[unit_id] = line.removeprefix("ActiveState=").strip()
-                unit_id = ""
+        # One block of properties per unit, separated by blank lines; the
+        # property order within a block is systemd's, not the requested one.
+        for block in result.stdout.split("\n\n"):
+            fields = dict(
+                line.split("=", 1) for line in block.splitlines() if "=" in line
+            )
+            unit_id = fields.get("Id", "").strip()
+            state = fields.get("ActiveState", "").strip()
+            if unit_id and state:
+                states[unit_id] = state
         return states
+
+    @classmethod
+    def _unit_alive(cls, states: dict[str, str] | None, unit: str) -> bool | None:
+        """False only for a unit systemd reports as ended; None when unknown."""
+        if states is None or unit not in states:
+            return None
+        return states[unit] not in cls.ENDED_UNIT_STATES
 
     def is_active(self, record: SessionRecord) -> bool:
         with self._lock:
             return self._is_active(record)
 
     def _is_active(self, record: SessionRecord) -> bool:
+        """Whether the session may still run; True when systemd cannot tell."""
         if record.backend == "systemd" and record.unit:
-            states = self._unit_states([record.unit])
-            return states.get(record.unit, "") in self.ACTIVE_UNIT_STATES
+            alive = self._unit_alive(self._unit_states([record.unit]), record.unit)
+            return alive is not False
         return self._local_process_alive(record)
 
     def _local_process_alive(self, record: SessionRecord) -> bool:
@@ -448,7 +573,7 @@ class SessionManager:
                     check=False,
                     timeout=2,
                 )
-            except (OSError, subprocess.TimeoutExpired):
+            except OSError, subprocess.TimeoutExpired:
                 pass
         elif record.pid and process_start_ticks(record.pid) == record.start_ticks:
             try:
@@ -516,9 +641,55 @@ class SessionManager:
                     continue
                 if record.phase != "finished" and self.is_active(record):
                     continue
-                path.unlink()
+                if self._awaits_playtime(record):
+                    # Left for active() to queue through take_finished; once
+                    # mark_playtime_counted runs, a later cleanup removes it.
+                    continue
+                self._remove_record(path, record)
+            except OSError, ValueError, TypeError:
+                continue
+        self._remove_orphan_locks()
+
+    @staticmethod
+    def _awaits_playtime(record: SessionRecord) -> bool:
+        """An ended game session whose playtime was never counted.
+
+        Without an end time or a log to take it from, the session's length is
+        unknown, so it is not worth keeping.
+        """
+        return bool(
+            record.kind == SessionKind.PRIMARY.value
+            and not record.playtime_counted
+            and record.started_at
+            and (
+                record.ended_at or (record.log_path and Path(record.log_path).is_file())
+            )
+        )
+
+    @staticmethod
+    def _remove_record(path: Path, record: SessionRecord) -> None:
+        lock_path = _lock_path(path)
+        with open(lock_path, "a", encoding="utf-8") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # A worker is updating this record right now; try next time.
+                return
+            path.unlink(missing_ok=True)
+            if record.log_path:
                 Path(record.log_path).unlink(missing_ok=True)
-            except (OSError, ValueError, TypeError):
+            lock_path.unlink(missing_ok=True)
+
+    def _remove_orphan_locks(self) -> None:
+        for lock_path in self.records_dir.glob("*.lock"):
+            if lock_path.with_suffix(".json").exists():
+                continue
+            try:
+                with open(lock_path, "a", encoding="utf-8") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if not lock_path.with_suffix(".json").exists():
+                        lock_path.unlink(missing_ok=True)
+            except OSError:
                 continue
 
     def _record_path(self, session_id: str) -> Path:

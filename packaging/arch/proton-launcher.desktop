@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[Desktop Entry]
+Type=Application
+Name=Proton Launcher
+Comment=Run executables and Wine commands in Steam Proton prefixes
+Exec=proton-launcher
+Icon=proton-launcher
+Terminal=false
+Categories=Game;

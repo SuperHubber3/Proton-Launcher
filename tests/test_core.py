@@ -54,7 +54,10 @@ from proton_launcher.runner import (
     unquote_environment_value,
 )
 from proton_launcher.steam import (
+    discover_games,
+    find_linux_runtime,
     is_component,
+    parse_appinfo,
     parse_appinfo_launches,
     parse_manifest,
     parse_shortcuts,
@@ -95,6 +98,45 @@ from proton_launcher.wemod_state import (
     read_global_store,
     save_cached_mapping,
 )
+
+
+def write_appinfo(path: Path, records: dict[int, dict]) -> None:
+    """Write a minimal appinfo V29 file holding ``records`` keyed by app ID."""
+    keys: list[str] = []
+
+    def collect(value):
+        for key, item in value.items():
+            if key not in keys:
+                keys.append(key)
+            if isinstance(item, dict):
+                collect(item)
+
+    def encode(value):
+        result = bytearray()
+        for key, item in value.items():
+            if isinstance(item, dict):
+                result.extend(b"\x00" + struct.pack("<i", keys.index(key)))
+                result.extend(encode(item))
+            else:
+                result.extend(b"\x01" + struct.pack("<i", keys.index(key)))
+                result.extend(str(item).encode() + b"\0")
+        result.extend(b"\x08")
+        return bytes(result)
+
+    body = bytearray()
+    for app_id, data in records.items():
+        collect(data)
+        payload = encode(data)
+        body.extend(struct.pack("<II", app_id, 60 + len(payload)) + bytes(60))
+        body.extend(payload)
+    body.extend(struct.pack("<II", 0, 0))
+    key_table_offset = 16 + len(body)
+    key_table = struct.pack("<I", len(keys)) + b"".join(
+        key.encode() + b"\0" for key in keys
+    )
+    path.write_bytes(
+        struct.pack("<IIQ", 0x07564429, 1, key_table_offset) + body + key_table
+    )
 
 
 class CoreTests(unittest.TestCase):
@@ -188,6 +230,50 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(protondb_app_id(game), 1593500)
         (game_dir / "STEAM_APPID.TXT").write_text("\u00b2\n")
         self.assertIsNone(protondb_app_id(game))
+
+    def test_non_steam_protondb_id_finds_unreal_binaries_metadata(self):
+        game_dir = self.tmp / "Game"
+        win64 = game_dir / "Game" / "Binaries" / "Win64"
+        win64.mkdir(parents=True)
+        (game_dir / "Game.exe").touch()
+        (win64 / "steam_appid.txt").write_text("1593500\n")
+        game = GameEntry(
+            GameSource.SHORTCUT,
+            42,
+            "Example",
+            self.tmp / "Steam",
+            self.tmp,
+            shortcut_exe=str(game_dir / "Game.exe"),
+        )
+
+        self.assertEqual(protondb_app_id(game), 1593500)
+
+    def test_non_steam_protondb_id_ignores_sibling_games(self):
+        library = self.tmp / "Games"
+        for name, app_id in (("Alpha", "111"), ("Beta", "222")):
+            (library / name).mkdir(parents=True)
+            (library / name / "steam_appid.txt").write_text(app_id)
+        (library / "Gamma.exe").touch()
+        game = GameEntry(
+            GameSource.SHORTCUT,
+            42,
+            "Gamma",
+            self.tmp / "Steam",
+            self.tmp,
+            shortcut_exe=str(library / "Gamma.exe"),
+        )
+
+        self.assertIsNone(protondb_app_id(game))
+        # Deeper folders of a sibling game are not searched either.
+        (library / "Beta" / "steam_appid.txt").unlink()
+        (library / "Alpha" / "steam_appid.txt").unlink()
+        nested = library / "Alpha" / "bin" / "x64"
+        nested.mkdir(parents=True)
+        (nested / "steam_appid.txt").write_text("111")
+        self.assertIsNone(protondb_app_id(game))
+        # The shortcut's own folder still wins over anything nearby.
+        (library / "steam_appid.txt").write_text("333")
+        self.assertEqual(protondb_app_id(game), 333)
 
     def test_bundled_steam_retry_helper_is_x64_pe(self):
         helper = (
@@ -782,6 +868,24 @@ class CoreTests(unittest.TestCase):
         self.assertIn(b'"note" "value with \\"quote\\""', updated)
         self.assertIn(b'"StateFlags" "4"', updated)
 
+    def test_manifest_state_flags_refuses_edits_that_change_other_values(self):
+        root, library = self.tmp / "Steam", self.tmp / "Library"
+        manifest = library / "steamapps" / "appmanifest_42.acf"
+        manifest.parent.mkdir(parents=True)
+        original = b'"AppState"\n{\n\t"appid" "42"\n\t"StateFlags" "6"\n}\n'
+        manifest.write_bytes(original)
+        game = GameEntry(GameSource.STEAM, 42, "A Game", root, library)
+
+        def corrupting_edit(data, replacements):
+            return data.replace(b'"42"', b'"43"').replace(b'"6"', b'"4"')
+
+        with patch(
+            "proton_launcher.steam.replace_scalar_values", side_effect=corrupting_edit
+        ):
+            with self.assertRaisesRegex(ValueError, "could not be verified"):
+                set_manifest_state_flags(game)
+        self.assertEqual(manifest.read_bytes(), original)
+
     def test_manifest_state_flags_rejects_duplicate_direct_values(self):
         root, library = self.tmp / "Steam", self.tmp / "Library"
         manifest = library / "steamapps" / "appmanifest_42.acf"
@@ -797,6 +901,53 @@ class CoreTests(unittest.TestCase):
             set_manifest_state_flags(game)
 
         self.assertEqual(manifest.read_bytes(), original)
+
+    def test_native_launch_runs_inside_the_mapped_steam_linux_runtime(self):
+        root, library = self.tmp / "Steam", self.tmp / "Library"
+        install = library / "steamapps" / "common" / "Game Dir"
+        executable = install / "game" / "start game.sh"
+        executable.parent.mkdir(parents=True)
+        executable.write_text("#!/bin/sh\n")
+        executable.chmod(0o755)
+        runtime = library / "steamapps" / "common" / "SteamLinuxRuntime_sniper"
+        runtime.mkdir(parents=True)
+        (runtime / "_v2-entry-point").touch()
+        game = GameEntry(
+            GameSource.STEAM,
+            730,
+            "Native",
+            root,
+            library,
+            install,
+            linux_runtime="SteamLinuxRuntime_sniper",
+            linux_runtime_dir=runtime,
+        )
+        profile = LaunchProfile(
+            "native",
+            "Native",
+            game.key,
+            use_native_runtime=True,
+            executable=str(executable),
+            arguments="-steam",
+            environment_text="STEAM_COMPAT_APP_ID=custom",
+        )
+
+        with patch.dict("proton_launcher.runner.os.environ", {}, clear=True):
+            spec = build_launch_spec(game, profile)
+
+        self.assertEqual(spec.program, str(runtime / "_v2-entry-point"))
+        self.assertEqual(
+            spec.arguments,
+            ["--verb=waitforexitandrun", "--", str(executable), "-steam"],
+        )
+        self.assertEqual(spec.working_directory, str(executable.parent))
+        self.assertEqual(spec.environment["STEAM_COMPAT_INSTALL_PATH"], str(install))
+        self.assertEqual(spec.environment["STEAM_COMPAT_LIBRARY_PATHS"], str(library))
+        self.assertEqual(spec.environment["STEAM_COMPAT_APP_ID"], "custom")
+
+        game.linux_runtime_dir = None
+        with self.assertRaisesRegex(ValueError, "SteamLinuxRuntime_sniper"):
+            build_launch_spec(game, profile)
 
     def test_native_launch_runs_executable_without_proton(self):
         root, library = self.tmp / "Steam", self.tmp / "Library"
@@ -963,6 +1114,69 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(game.launch_options[0].available)
         self.assertTrue(game.launch_options[1].available)
 
+    def test_appinfo_parser_reads_linux_runtime_mappings(self):
+        def native(mappings=None):
+            config = {"launch": {"0": {"executable": "run.sh"}}}
+            if mappings:
+                config["app_mappings"] = mappings
+            return {"appinfo": {"config": config}}
+
+        path = self.tmp / "appinfo.vdf"
+        write_appinfo(
+            path,
+            {
+                42: native(
+                    {"1": {"platform": "linux", "tool": "SteamLinuxRuntime_sniper"}}
+                ),
+                43: native(),
+                44: native(),
+                45: native(),
+                891390: {
+                    "appinfo": {
+                        "extended": {
+                            "app_mappings": {
+                                "42": {
+                                    "platform": "linux",
+                                    "tool": "SteamLinuxRuntime_soldier",
+                                },
+                                "43": {
+                                    "platform": "linux",
+                                    "tool": "SteamLinuxRuntime_soldier",
+                                },
+                                "44": {
+                                    "platform": "linux",
+                                    "tool": "proton_experimental",
+                                },
+                            }
+                        }
+                    }
+                },
+            },
+        )
+
+        launches, runtimes = parse_appinfo(path, {42, 43, 44, 45})
+
+        self.assertEqual(set(launches), {42, 43, 44, 45})
+        # The app's own mapping wins; Proton mappings are not Linux runtimes.
+        self.assertEqual(
+            runtimes,
+            {42: "SteamLinuxRuntime_sniper", 43: "SteamLinuxRuntime_soldier"},
+        )
+
+    def test_find_linux_runtime_needs_the_container_entry_point(self):
+        first, second = self.tmp / "First", self.tmp / "Second"
+        (first / "steamapps" / "common" / "SteamLinuxRuntime_sniper").mkdir(
+            parents=True
+        )
+        runtime = second / "steamapps" / "common" / "SteamLinuxRuntime_sniper"
+        runtime.mkdir(parents=True)
+        (runtime / "_v2-entry-point").touch()
+
+        self.assertEqual(
+            find_linux_runtime([first, second], "steamlinuxruntime_sniper"), runtime
+        )
+        self.assertIsNone(find_linux_runtime([first], "SteamLinuxRuntime_sniper"))
+
     def test_appinfo_parser_reads_windows_and_linux_launch_options(self):
         appinfo = {
             "appinfo": {
@@ -999,42 +1213,8 @@ class CoreTests(unittest.TestCase):
                 }
             }
         }
-        keys: list[str] = []
-
-        def collect(value):
-            for key, item in value.items():
-                if key not in keys:
-                    keys.append(key)
-                if isinstance(item, dict):
-                    collect(item)
-
-        def encode(value):
-            result = bytearray()
-            for key, item in value.items():
-                if isinstance(item, dict):
-                    result.extend(b"\x00" + struct.pack("<i", keys.index(key)))
-                    result.extend(encode(item))
-                else:
-                    result.extend(b"\x01" + struct.pack("<i", keys.index(key)))
-                    result.extend(str(item).encode() + b"\0")
-            result.extend(b"\x08")
-            return bytes(result)
-
-        collect(appinfo)
-        payload = encode(appinfo)
-        record = struct.pack("<II", 42, 60 + len(payload)) + bytes(60) + payload
-        terminator = struct.pack("<II", 0, 0)
-        key_table_offset = 16 + len(record) + len(terminator)
-        key_table = struct.pack("<I", len(keys)) + b"".join(
-            key.encode() + b"\0" for key in keys
-        )
         path = self.tmp / "appinfo.vdf"
-        path.write_bytes(
-            struct.pack("<IIQ", 0x07564429, 1, key_table_offset)
-            + record
-            + terminator
-            + key_table
-        )
+        write_appinfo(path, {42: appinfo})
 
         self.assertEqual(
             parse_appinfo_launches(path, {42})[42],
@@ -1091,6 +1271,42 @@ class CoreTests(unittest.TestCase):
         game = parse_shortcuts(path, root, [root])[0]
         self.assertEqual(game.app_id, 2161939840)
         self.assertEqual(game.shortcut_exe, "/games/a.exe")
+
+    def test_corrupt_shortcuts_file_is_reported_not_fatal(self):
+        root = self.tmp / "Steam"
+        (root / "steamapps").mkdir(parents=True)
+        config = root / "userdata" / "1" / "config"
+        config.mkdir(parents=True)
+        data = vdf.binary_dumps(
+            {"shortcuts": {"0": {"appid": 7, "AppName": "Game", "exe": "/g.exe"}}}
+        )
+        for size in (5, 21, len(data) - 2):
+            (config / "shortcuts.vdf").write_bytes(data[:size])
+            with patch("proton_launcher.steam.DEFAULT_STEAM_ROOTS", ()):
+                games, issues = discover_games([str(root)])
+            self.assertEqual(games, [])
+            self.assertEqual(len(issues), 1, size)
+            self.assertIn("Could not parse shortcuts", issues[0].message)
+
+    def test_shortcuts_skip_malformed_entries(self):
+        root = self.tmp / "Steam"
+        root.mkdir()
+        path = self.tmp / "shortcuts.vdf"
+        path.write_bytes(
+            vdf.binary_dumps(
+                {
+                    "shortcuts": {
+                        "0": "not an object",
+                        "1": {"AppName": "No ID"},
+                        "2": {"appid": 9, "AppName": "Good", "exe": "/g.exe"},
+                    }
+                }
+            )
+        )
+        games = parse_shortcuts(path, root, [root])
+        self.assertEqual([game.name for game in games], ["Good"])
+        path.write_bytes(vdf.binary_dumps({"shortcuts": "broken"}))
+        self.assertEqual(parse_shortcuts(path, root, [root]), [])
 
     def test_launch_spec(self):
         proton = self.tmp / "proton"
@@ -1863,6 +2079,23 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(
             clean_process_output(f"{benign}\n{missing}\n{crash}"), f"{missing}\n{crash}"
         )
+
+    def test_declined_lsfg_layer_loader_errors_are_hidden(self):
+        instance = (
+            "ERROR: [Loader Message] Code 0 : loader_create_instance_chain: Failed "
+            "to find 'vkGetInstanceProcAddr' in layer "
+            '"/home/u/.local/lib/liblsfg-vk-layer.so"'
+        )
+        device = (
+            "ERROR: [Loader Message] Code 0 : loader_create_device_chain: Failed to "
+            "find 'vkGetInstanceProcAddr' in layer "
+            '"/home/u/.local/lib/liblsfg-vk-layer.so".  Skipping layer.'
+        )
+        other = (
+            "ERROR: [Loader Message] Code 0 : Failed to find 'vkGetInstanceProcAddr' "
+            'in layer "/usr/lib/libVkLayer_other.so"'
+        )
+        self.assertEqual(clean_process_output(f"{instance}\n{device}\n{other}"), other)
 
     def test_prepares_missing_compatdata_directory(self):
         prefix = self.tmp / "steamapps" / "compatdata" / "2462212442"

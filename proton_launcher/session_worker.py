@@ -10,7 +10,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .process_watcher import find_matching_pids
+from .exit_backups import after_session_exit
+from .launch_hooks import after_exit_in_worker
+from .process_watcher import PrefixMatcher, find_matching_pids
 from .sessions import merge_record_fields, process_start_ticks
 
 # Steam can spend minutes on shader compilation, prefix maintenance, or a
@@ -29,14 +31,14 @@ def _update_record(path: Path, phase: str) -> None:
 def _merge(path: Path, fields: dict[str, Any]) -> None:
     try:
         merge_record_fields(path, fields)
-    except (OSError, ValueError, TypeError):
+    except OSError, ValueError, TypeError:
         pass
 
 
 def _read_json(path: Path) -> dict[str, Any]:
     try:
         value = json.loads(path.read_text())
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return {}
     return value if isinstance(value, dict) else {}
 
@@ -64,7 +66,7 @@ def _parent_finished(record: Path) -> bool:
                 check=False,
                 timeout=5,
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except OSError, subprocess.TimeoutExpired:
             return False
         return result.stdout.strip() not in {"active", "activating", "reloading"}
     pid = int(parent.get("pid") or 0)
@@ -109,7 +111,8 @@ def _run_and_record_exit(spec: dict[str, Any], record: Path) -> int:
             break
         except InterruptedError:
             continue
-    _merge(record, {"ended_at": time.time()})
+    # The exit code shows in the launch history.
+    _merge(record, {"ended_at": time.time(), "exit_code": code})
     return code
 
 
@@ -169,11 +172,51 @@ def _wait_and_exec(payload: dict[str, Any], record: Path) -> None:
     _exec(payload["launch_spec"])
 
 
+def _start_steam_request(
+    spec: dict[str, Any], use_systemd: bool
+) -> subprocess.Popen | None:
+    """Send the steam:// request without making it part of this session.
+
+    When the Steam client is not running, the request command becomes the
+    client itself. Left in this worker's control group or process group, it
+    would be killed with the session, and the session could not tell the
+    request apart from the game. A separate systemd scope (or, without systemd,
+    a separate session) keeps the client alive after this session ends.
+    """
+    command = [str(spec["program"]), *[str(item) for item in spec.get("arguments", [])]]
+    environment = {str(key): str(value) for key, value in spec["environment"].items()}
+    options: dict[str, Any] = {
+        "cwd": str(spec["working_directory"]),
+        "env": environment,
+        "stdin": subprocess.DEVNULL,
+        # The client's own output would otherwise fill this session's log for
+        # as long as Steam runs.
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "start_new_session": True,
+    }
+    print("$", " ".join(command), flush=True)
+    if use_systemd:
+        scoped = ["systemd-run", "--user", "--scope", "--collect", "--quiet", "--"]
+        try:
+            return subprocess.Popen([*scoped, *command], **options)
+        except OSError as error:
+            print(
+                f"Could not start a separate systemd scope ({error}); "
+                "starting the Steam request directly",
+                flush=True,
+            )
+    try:
+        return subprocess.Popen(command, **options)
+    except OSError as error:
+        print(f"Could not send the Steam request: {error}", flush=True)
+        return None
+
+
 def _steam_managed(payload: dict[str, Any], record: Path) -> int:
     spec = payload["launch_spec"]
     prefix = Path(payload["prefix"])
     baseline = _prefix_pids(prefix)
-    environment = {str(key): str(value) for key, value in spec["environment"].items()}
     tracked: set[int] = set()
     stopping = False
 
@@ -182,16 +225,23 @@ def _steam_managed(payload: dict[str, Any], record: Path) -> int:
         stopping = True
 
     signal.signal(signal.SIGTERM, terminate)
-    request = subprocess.Popen(
-        [str(spec["program"]), *[str(item) for item in spec.get("arguments", [])]],
-        cwd=str(spec["working_directory"]),
-        env=environment,
-    )
+    request = _start_steam_request(spec, bool(payload.get("systemd")))
+    if request is None:
+        return 1
+    # Counted from sending the request: with the client not yet running, the
+    # request command is the client and does not exit.
     deadline = time.monotonic() + STEAM_LAUNCH_TIMEOUT
     empty_since: float | None = None
     running_reported = False
+    request_reported = False
     while True:
-        request.poll()
+        if not request_reported and request.poll() is not None:
+            request_reported = True
+            if request.returncode:
+                print(
+                    f"The Steam request exited with code {request.returncode}",
+                    flush=True,
+                )
         current = _prefix_pids(prefix) - baseline
         tracked |= current
         if current:
@@ -203,17 +253,17 @@ def _steam_managed(payload: dict[str, Any], record: Path) -> int:
             empty_since = empty_since or time.monotonic()
             if time.monotonic() - empty_since >= 2:
                 return 0
-        elif request.returncode is not None and time.monotonic() >= deadline:
+        elif time.monotonic() >= deadline:
             # Steam may still be compiling shaders or showing a launcher, so
-            # this only fires long after the request command itself exited.
+            # this allows minutes before giving up.
             print(
                 f"No game process appeared in {prefix} within "
-                f"{STEAM_LAUNCH_TIMEOUT:.0f} seconds of the Steam request "
-                f"exiting (code {request.returncode}); giving up on this "
-                "session. The game may still start through Steam.",
+                f"{STEAM_LAUNCH_TIMEOUT:.0f} seconds of the Steam request; "
+                "giving up on this session. The game may still start through "
+                "Steam.",
                 flush=True,
             )
-            return request.returncode or 0
+            return 0
         if stopping:
             for pid in _prefix_pids(prefix) - baseline:
                 try:
@@ -230,14 +280,14 @@ def _steam_managed(payload: dict[str, Any], record: Path) -> int:
         time.sleep(0.25)
 
 
-def _prefix_pids(prefix: Path) -> set[int]:
-    expected = os.fsencode(f"STEAM_COMPAT_DATA_PATH={prefix}")
+def _prefix_pids(prefix: Path, proc_root: Path = Path("/proc")) -> set[int]:
+    matcher = PrefixMatcher(prefix)
     result: set[int] = set()
-    for entry in Path("/proc").iterdir():
+    for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
         try:
-            if expected in (entry / "environ").read_bytes().split(b"\0"):
+            if matcher.matches((entry / "environ").read_bytes().split(b"\0")):
                 result.add(int(entry.name))
         except OSError:
             continue
@@ -256,9 +306,17 @@ def run(spec_path: Path) -> int:
     if payload.get("steam_managed"):
         code = _steam_managed(payload, record)
         _merge(record, {"ended_at": time.time()})
+        # Steam's game is not in this session; _steam_managed already waited
+        # for the prefix's processes to end.
+        after_session_exit(payload, record, wait_for_processes=False)
+        # The post-exit command runs after the save backup.
+        after_exit_in_worker(payload, record)
         return code
     if payload.get("track_exit"):
-        return _run_and_record_exit(payload["launch_spec"], record)
+        code = _run_and_record_exit(payload["launch_spec"], record)
+        after_session_exit(payload, record)
+        after_exit_in_worker(payload, record)
+        return code
     _exec(payload["launch_spec"])
     return 0
 

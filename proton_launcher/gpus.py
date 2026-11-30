@@ -27,6 +27,14 @@ VULKAN_DRIVER_PATTERNS = {
     "xe": "*intel*",
     "nouveau": "*nouveau*",
 }
+# Where Mesa's device-select layer can be installed. It picks a Vulkan device
+# by PCI address for any vendor, including NVIDIA's driver.
+VULKAN_IMPLICIT_LAYER_DIRS = (
+    Path("/usr/share/vulkan/implicit_layer.d"),
+    Path("/usr/local/share/vulkan/implicit_layer.d"),
+    Path("/etc/vulkan/implicit_layer.d"),
+    Path("~/.local/share/vulkan/implicit_layer.d"),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,39 +146,78 @@ def find_gpu(slot: str, gpus: list[GpuDevice]) -> GpuDevice | None:
     return next((gpu for gpu in gpus if gpu.slot == wanted), None)
 
 
+def mesa_device_select_available() -> bool:
+    """Whether Mesa's device-select Vulkan layer is installed."""
+    for directory in VULKAN_IMPLICIT_LAYER_DIRS:
+        try:
+            if any(directory.expanduser().glob("*device_select*.json")):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _several_nvidia(gpus: list[GpuDevice]) -> bool:
+    return sum(1 for other in gpus if other.driver == "nvidia") > 1
+
+
 def nvidia_selectable(gpu: GpuDevice, gpus: list[GpuDevice]) -> bool:
-    """PRIME offload can only target "the" NVIDIA GPU, not one of several."""
-    return sum(1 for other in gpus if other.driver == "nvidia") <= 1
+    """Whether ``gpu`` can be chosen. NVIDIA's own variables can only target
+    "the" NVIDIA GPU; with several, Mesa's device-select layer picks one for
+    Vulkan by PCI address."""
+    if gpu.driver != "nvidia" or not _several_nvidia(gpus):
+        return True
+    return mesa_device_select_available()
+
+
+def nvidia_vulkan_only(gpu: GpuDevice, gpus: list[GpuDevice]) -> bool:
+    """True when choosing ``gpu`` steers Vulkan but not OpenGL."""
+    return gpu.driver == "nvidia" and _several_nvidia(gpus)
+
+
+def _dri_prime(gpu: GpuDevice) -> str:
+    domain, bus, rest = gpu.slot.split(":")
+    device, function = rest.split(".")
+    return f"pci-{domain}_{bus}_{device}_{function}"
 
 
 def gpu_environment(gpu: GpuDevice, gpus: list[GpuDevice]) -> dict[str, str]:
     """Environment that makes OpenGL and Vulkan programs render on ``gpu``."""
     environment: dict[str, str] = {}
     pattern = VULKAN_DRIVER_PATTERNS.get(gpu.driver)
-    if gpu.driver == "nvidia" and not nvidia_selectable(gpu, gpus):
+    if not nvidia_selectable(gpu, gpus):
         raise ValueError(
-            f"{gpu.name} cannot be chosen: with several NVIDIA GPUs, the NVIDIA "
-            "driver offers no variable that selects one of them. Use System "
-            "default or the NVIDIA settings instead"
+            f"{gpu.name} cannot be chosen: with several NVIDIA GPUs only Mesa's "
+            "device-select Vulkan layer can pick one, and it is not installed "
+            "(it ships with Mesa, or as vulkan-mesa-layers / "
+            "mesa-vulkan-drivers). Use System default or the NVIDIA settings "
+            "instead"
         )
+    same_ids = [
+        other
+        for other in gpus
+        if (other.vendor_id, other.device_id) == (gpu.vendor_id, gpu.device_id)
+    ]
     if gpu.driver == "nvidia":
         environment["__GLX_VENDOR_LIBRARY_NAME"] = "nvidia"
         environment["__VK_LAYER_NV_optimus"] = "NVIDIA_only"
         if not gpu.boot_vga:
             # PRIME render offload: another GPU drives the display.
             environment["__NV_PRIME_RENDER_OFFLOAD"] = "1"
+        if _several_nvidia(gpus):
+            # NVIDIA_only still shows every NVIDIA GPU; the device-select
+            # layer narrows Vulkan to this one by its PCI address.
+            environment["DRI_PRIME"] = _dri_prime(gpu)
+            environment["MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE"] = "1"
+            if len(same_ids) == 1:
+                environment["MESA_VK_DEVICE_SELECT"] = (
+                    f"{gpu.vendor_id}:{gpu.device_id}"
+                )
     else:
-        domain, bus, rest = gpu.slot.split(":")
-        device, function = rest.split(".")
-        environment["DRI_PRIME"] = f"pci-{domain}_{bus}_{device}_{function}"
+        environment["DRI_PRIME"] = _dri_prime(gpu)
         # Mesa's device-select layer: expose only the chosen device so
         # DXVK and VKD3D cannot fall back to a discrete GPU they rank higher.
         environment["MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE"] = "1"
-        same_ids = [
-            other
-            for other in gpus
-            if (other.vendor_id, other.device_id) == (gpu.vendor_id, gpu.device_id)
-        ]
         if len(same_ids) == 1:
             environment["MESA_VK_DEVICE_SELECT"] = f"{gpu.vendor_id}:{gpu.device_id}"
         if any(other.driver == "nvidia" for other in gpus):

@@ -156,40 +156,23 @@ def _interactive_repair(error: ConfigValidationError) -> None:
             os.unlink(temporary)
 
 
-def _list_games() -> int:
-    from .cli import short_reference
-    from .steam import discover_games
-
-    try:
-        store = ConfigStore(read_only=True)
-    except ConfigValidationError as error:
-        print(f"Configuration error: {error}", file=sys.stderr)
-        return 1
-    settings = store.settings
-    games, _issues = discover_games(
-        settings["custom_steam_roots"], settings["custom_libraries"]
-    )
-    for game in sorted(games, key=lambda item: item.name.casefold()):
-        print(f"{short_reference(game, games)}\t{game.name}")
-        for profile in (
-            store.profiles(game.key) if game.key in store.data["games"] else []
-        ):
-            print(f"    profile {profile.id}\t{profile.name}")
-    return 0
-
-
 def main(argv: list[str] | None = None) -> int:
-    from .cli import build_parser
+    """Start the GUI or run a command; also the ``proton-launcher`` script."""
+    from .cli import HEADLESS_COMMANDS, build_parser, command_of, usage_error
     from .instance import InstanceLock, InstanceServer, forward_request
 
     arguments = sys.argv[1:] if argv is None else argv
     parser = build_parser()
     # Qt consumes its own options (for example -platform) from sys.argv.
-    options, _unknown = parser.parse_known_args(arguments)
-    if options.list:
-        return _list_games()
-    if options.profile and not options.launch:
-        parser.error("--profile requires --launch")
+    options, unknown = parser.parse_known_args(arguments)
+    problem = usage_error(options, unknown)
+    if problem:
+        parser.error(problem)
+    if command_of(options) in HEADLESS_COMMANDS:
+        # No QApplication: these work without a display.
+        from .cli_commands import run
+
+        return run(options)
 
     app = QApplication(sys.argv)
     app.setApplicationName("Proton Launcher")
@@ -198,9 +181,16 @@ def main(argv: list[str] | None = None) -> int:
         "launch": options.launch or "",
         "profile": options.profile,
         "show": not options.launch and not options.hidden,
+        "couch": options.couch,
     }
-    lock = InstanceLock()
-    if not lock.acquire():
+    try:
+        lock = InstanceLock()
+        acquired = lock.acquire()
+    except OSError as exc:
+        # For example an unsafe runtime directory planted by another user.
+        QMessageBox.critical(None, "Proton Launcher could not start", str(exc))
+        return 1
+    if not acquired:
         # Another instance owns the name; it may still be starting up.
         deadline = time.monotonic() + STARTUP_WAIT_SECONDS
         reply = forward_request(request)
@@ -246,7 +236,9 @@ def main(argv: list[str] | None = None) -> int:
             window.show()
     else:
         server.set_handler(window.handle_instance_request)
-        if not (options.hidden and window.tray.isVisible()):
+        if options.couch:
+            window.enter_couch_mode()
+        elif not (options.hidden and window.tray.isVisible()):
             window.show()
     return app.exec()
 

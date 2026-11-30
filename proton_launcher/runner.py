@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from urllib.parse import quote
 
+from .dll_overrides import game_dll_overrides
+from .dxvk_tuning import apply_dxvk_tuning
 from .gpus import (
     GpuDevice,
     detect_gpus,
@@ -17,13 +19,21 @@ from .gpus import (
     gamescope_device_argument,
     gpu_environment,
 )
+from .launch_hooks import wrapper_arguments
 from .models import (
-    DEFAULT_NON_STEAM_WINEDLLOVERRIDES,
     DEFAULT_WEMOD_WINEDLLOVERRIDES,
     GameEntry,
     LaunchProfile,
     LaunchSpec,
 )
+from .performance import (
+    MANGOHUD_CONFIG_VARIABLE,
+    apply_performance_logging,
+    records_performance,
+)
+from .profile_prefix import profile_prefix_path, require_steam_compatible
+from .resources import data_path
+from .steam_accounts import steam_client_command
 from .upscalers import (
     UPSCALER_FIELDS,
     apply_upscaler_environment,
@@ -34,9 +44,7 @@ from .util import expanded_path, unquote_path
 
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 WINDOWS_PATH = re.compile(r"^([A-Za-z]):[\\/](.*)$")
-RUNAS_HELPER = (
-    Path(__file__).resolve().parent.parent / "helpers" / "runas-helper.exe.so"
-)
+RUNAS_HELPER = data_path("helpers", "runas-helper.exe.so")
 WEMOD_OVERRIDES_VARIABLE = "PL_WEMOD_WINEDLLOVERRIDES"
 WEMOD_STEAM_LIBRARY_VARIABLE = "PL_WEMOD_STEAM_LIBRARY"
 WEMOD_STEAM_APP_ID_VARIABLE = "PL_WEMOD_STEAM_APP_ID"
@@ -185,6 +193,9 @@ def _host_wrapper_arguments(
         arguments.extend((gamescope, *_gamescope_arguments(profile), "--"))
     if profile.enable_gamemode:
         arguments.append(_required_program("gamemoderun", "GameMode"))
+    # The profile's own wrapper (launch_hooks.py): inside Gamescope, after
+    # GameMode, before MangoHud and Proton or the runtime's entry point.
+    arguments.extend(wrapper_arguments(profile))
     if profile.enable_mangohud and not (profile.enable_gamescope and allow_gamescope):
         arguments.append(_required_program("mangohud", "MangoHud"))
     return arguments
@@ -207,6 +218,10 @@ def _apply_overlay_environment(
 ) -> None:
     if not profile.inject_steam_overlay:
         return
+    if not game.source.is_steam:
+        raise ValueError(
+            "Steam overlay injection is only available for Steam games and shortcuts"
+        )
     app_id = profile.overlay_app_id.strip() or str(game.app_id)
     if not app_id.isdigit() or int(app_id) < 1:
         raise ValueError("Overlay app ID must be a positive integer")
@@ -225,7 +240,10 @@ def _apply_overlay_environment(
 
 
 def _build_native_launch_spec(
-    game: GameEntry, profile: LaunchProfile, session_id: str = ""
+    game: GameEntry,
+    profile: LaunchProfile,
+    session_id: str = "",
+    performance_dir: Path | None = None,
 ) -> LaunchSpec:
     if profile.enable_hdr and not profile.enable_gamescope:
         raise ValueError("Native HDR requires Gamescope")
@@ -261,6 +279,8 @@ def _build_native_launch_spec(
     _apply_device_environment(profile, environment)
     if session_id:
         environment["PROTON_LAUNCHER_SESSION_ID"] = session_id
+    if performance_dir is not None and records_performance(profile):
+        apply_performance_logging(environment, performance_dir)
     _apply_overlay_environment(game, profile, environment)
     if profile.working_directory:
         working_value = unquote_path(profile.working_directory)
@@ -275,7 +295,39 @@ def _build_native_launch_spec(
         working = expanded_path(game.shortcut_start_dir)
     else:
         working = Path.home()
+    if game.linux_runtime:
+        program, arguments = _linux_runtime_command(
+            game, program, arguments, environment
+        )
     return _wrap_launch_spec(program, arguments, environment, working, profile)
+
+
+def _linux_runtime_command(
+    game: GameEntry, program: str, arguments: list[str], environment: dict[str, str]
+) -> tuple[str, list[str]]:
+    """Run a native game inside the Steam Linux Runtime container Steam uses."""
+    entry_point = (
+        game.linux_runtime_dir / "_v2-entry-point" if game.linux_runtime_dir else None
+    )
+    if entry_point is None or not entry_point.is_file():
+        raise ValueError(
+            f"{game.name} must run inside {game.linux_runtime}, which is not "
+            "installed. Launch the game once from Steam, which installs it, or "
+            "install it from the Tools section of the Steam library"
+        )
+    # pressure-vessel reads these to decide which host directories to share
+    # into the container; Steam sets them for its own native launches.
+    if game.install_dir:
+        environment.setdefault("STEAM_COMPAT_INSTALL_PATH", str(game.install_dir))
+    environment.setdefault("STEAM_COMPAT_LIBRARY_PATHS", str(game.library_root))
+    environment.setdefault("STEAM_COMPAT_CLIENT_INSTALL_PATH", str(game.steam_root))
+    environment.setdefault("STEAM_COMPAT_APP_ID", str(game.app_id))
+    return str(entry_point), [
+        "--verb=waitforexitandrun",
+        "--",
+        program,
+        *arguments,
+    ]
 
 
 def process_environment() -> dict[str, str]:
@@ -292,7 +344,12 @@ def process_environment() -> dict[str, str]:
 
 
 def clean_process_output(text: str) -> str:
-    """Hide expected dual-architecture Steam overlay preload warnings."""
+    """Hide expected, harmless loader warnings.
+
+    That covers the Steam overlay's dual-architecture preload warnings, and
+    the Vulkan loader's complaint when lsfg-vk declines to load into a program
+    it has no profile for (it refuses the loader handshake on purpose).
+    """
     kept: list[str] = []
     for line in text.splitlines():
         lowered = line.casefold()
@@ -300,6 +357,9 @@ def clean_process_output(text: str) -> str:
             "gameoverlayrenderer.so" in lowered
             and "wrong elf class" in lowered
             and "ignored" in lowered
+        ) or (
+            "liblsfg-vk-layer" in lowered
+            and "failed to find 'vkgetinstanceprocaddr'" in lowered
         )
         if not benign:
             kept.append(line)
@@ -382,7 +442,7 @@ def to_wine_path(path: Path, prefix: Path) -> str:
         try:
             root = mapping.resolve(strict=False)
             host.relative_to(root)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             continue
         mappings.append((len(root.parts), mapping.name[0].upper(), root))
     if not mappings:
@@ -399,13 +459,19 @@ def build_launch_spec(
     prefix: Path | None = None,
     wemod_path: str = "",
     session_id: str = "",
+    performance_dir: Path | None = None,
 ) -> LaunchSpec:
+    """Build a direct launch.
+
+    ``performance_dir`` is the session's MangoHud log folder; it is used only
+    when the profile records performance with MangoHud enabled.
+    """
     if profile.use_native_runtime:
-        return _build_native_launch_spec(game, profile, session_id)
+        return _build_native_launch_spec(game, profile, session_id, performance_dir)
     proton = expanded_path(profile.proton_path)
     if not proton.is_file():
         raise ValueError(f"Proton launcher does not exist: {proton}")
-    prefix_path = prefix or game.default_prefix
+    prefix_path = prefix or profile_prefix_path(profile) or game.default_prefix
     arguments = ["run"]
     executable_path: Path | None = None
     if profile.mode == "executable":
@@ -463,10 +529,26 @@ def build_launch_spec(
             environment[name] = value
     game_only_environment = _runtime_environment(profile, environment)
     game_only_environment |= _apply_device_environment(profile, environment)
-    if profile.apply_online_fix:
-        environment["WINEDLLOVERRIDES"] = DEFAULT_NON_STEAM_WINEDLLOVERRIDES
+    try:
+        game_only_environment |= apply_dxvk_tuning(
+            profile, environment, profile_environment
+        )
+    except OSError as error:
+        raise ValueError(f"Could not write the profile's dxvk.conf: {error}") from error
+    # Online-fix defaults < environment text < the profile's DLL overrides.
+    dll_overrides = game_dll_overrides(
+        profile.dll_overrides,
+        environment.get("WINEDLLOVERRIDES"),
+        profile.apply_online_fix,
+    )
+    if dll_overrides is not None:
+        environment["WINEDLLOVERRIDES"] = dll_overrides
     environment["STEAM_COMPAT_DATA_PATH"] = str(prefix_path)
     environment["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = str(game.steam_root)
+    if performance_dir is not None and records_performance(profile):
+        # Gamescope passes the environment on to mangoapp, which logs too.
+        apply_performance_logging(environment, performance_dir)
+        game_only_environment.add(MANGOHUD_CONFIG_VARIABLE)
     _apply_overlay_environment(game, profile, environment)
     if profile.working_directory:
         working = resolve_working_directory(profile.working_directory, prefix_path)
@@ -549,7 +631,9 @@ def build_followup_launch_spec(
         working_directory=profile.working_directory,
         environment_text=profile.environment_text,
         apply_online_fix=profile.apply_online_fix,
+        dll_overrides=dict(profile.dll_overrides),
         run_as_admin=profile.followup_run_as_admin,
+        profile_prefix=profile.profile_prefix,
     )
     return build_launch_spec(game, followup, prefix)
 
@@ -568,7 +652,7 @@ def build_wemod_launch_spec(
     if not wemod.is_file():
         raise ValueError(f"WeMod launcher does not exist: {wemod}")
 
-    prefix_path = prefix or game.default_prefix
+    prefix_path = prefix or profile_prefix_path(profile) or game.default_prefix
     wemod_executable = resolve_wemod_executable(wemod)
     environment = process_environment()
     environment["STEAM_COMPAT_DATA_PATH"] = str(prefix_path)
@@ -622,11 +706,17 @@ def build_steam_launch_spec(
     game: GameEntry, profile: LaunchProfile | None = None
 ) -> LaunchSpec:
     """Ask the Steam client to launch a registered Steam or shortcut app."""
-    program = shutil.which("steam")
-    if not program:
-        candidates = (game.steam_root / "steam.sh", game.steam_root / "steam")
-        program = next((str(path) for path in candidates if path.is_file()), "")
-    if not program:
+    # Steam always uses its own compatdata folder for the game.
+    require_steam_compatible(profile)
+    if not game.source.is_steam:
+        raise ValueError(
+            f"{game.name} is not in Steam; turn off Launch through Steam to "
+            "launch it directly"
+        )
+    # A Flatpak or Snap library must be handed to that client, not a native one.
+    program, *client_arguments = steam_client_command(game.steam_root)
+    found = Path(program).is_file() if "/" in program else shutil.which(program)
+    if not found:
         raise ValueError("Could not find the Steam client executable")
     working = (
         game.install_dir
@@ -661,4 +751,6 @@ def build_steam_launch_spec(
         # Steam's dialog route honors its saved choice when several entries
         # share a launch type, so it is the only safe external route then.
         arguments = [f"steam://launch/{game.app_id}{suffix}"]
-    return LaunchSpec(program, arguments, process_environment(), str(working))
+    return LaunchSpec(
+        program, [*client_arguments, *arguments], process_environment(), str(working)
+    )

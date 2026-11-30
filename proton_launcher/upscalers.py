@@ -6,14 +6,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import tomllib
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-
-try:  # Python 3.11+
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover - Python 3.10
-    tomllib = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,7 +152,7 @@ def detect_lsfg(directories: list[Path] | None = None) -> LsfgInstall | None:
         for manifest in manifests:
             try:
                 layer = json.loads(manifest.read_text(encoding="utf-8"))["layer"]
-            except (OSError, ValueError, KeyError, TypeError):
+            except OSError, ValueError, KeyError, TypeError:
                 continue
             name = layer.get("name", "") if isinstance(layer, dict) else ""
             version = str(layer.get("implementation_version", ""))
@@ -184,29 +180,17 @@ def lsfg_profile_names(path: Path | None = None) -> list[str]:
         text = path.read_text(encoding="utf-8")
     except OSError:
         return []
-    if tomllib is not None:
-        try:
-            profiles = tomllib.loads(text).get("profile", [])
-        except tomllib.TOMLDecodeError:
-            return []
-        if not isinstance(profiles, list):
-            return []
-        return [
-            str(item["name"])
-            for item in profiles
-            if isinstance(item, dict) and isinstance(item.get("name"), str)
-        ]
-    names: list[str] = []
-    in_profile = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("["):
-            in_profile = stripped == "[[profile]]"
-            continue
-        match = re.match(r'name\s*=\s*"((?:[^"\\]|\\.)*)"', stripped)
-        if in_profile and match:
-            names.append(match.group(1).replace('\\"', '"'))
-    return names
+    try:
+        profiles = tomllib.loads(text).get("profile", [])
+    except tomllib.TOMLDecodeError:
+        return []
+    if not isinstance(profiles, list):
+        return []
+    return [
+        str(item["name"])
+        for item in profiles
+        if isinstance(item, dict) and isinstance(item.get("name"), str)
+    ]
 
 
 def lsfg_environment(

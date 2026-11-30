@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -493,6 +495,59 @@ class InstallTests(TempDirTest):
             self.install(entry, client)
         self.assertEqual(list(self.target.tools_dir.iterdir()), [])
 
+    def test_decompression_and_http_errors_become_build_errors(self):
+        entry = self.release_with(f"sha256:{self.sha256}", None)
+        client, opener = self.client()
+        with patch.object(pb, "safe_extract", side_effect=zlib.error("bad data")):
+            with self.assertRaisesRegex(pb.ProtonBuildError, "bad data"):
+                self.install(entry, client)
+        self.assert_no_leftovers()
+
+        class BrokenResponse(FakeResponse):
+            def read(self, *_args):
+                raise http.client.IncompleteRead(b"partial", 10)
+
+        url = "https://example.invalid/GE-Proton11-12-x86_64.tar.gz"
+        opener.routes[url] = BrokenResponse(b"")
+        with self.assertRaises(pb.ProtonBuildError):
+            self.install(entry, client)
+        self.assert_no_leftovers()
+
+    def test_stale_temp_entries_are_swept_before_install(self):
+        tools = self.target.tools_dir
+        tools.mkdir()
+        old = time.time() - 2 * pb.STALE_TEMP_SECONDS
+        part = tools / ".proton-launcher-ab12_cd3.part"
+        part.write_bytes(b"x")
+        extract = tools / ".proton-launcher-extract-k2j4h5g6"
+        make_build(extract, "GE-Proton9-1")
+        removing = tools / ".proton-launcher-remove-zz9yy8xx"
+        make_build(removing, "GE-Proton8-1")
+        fresh = tools / ".proton-launcher-extract-fresh123"
+        fresh.mkdir()
+        outside = make_build(self.tmp / "elsewhere", "GE-Proton7-1")
+        link = tools / ".proton-launcher-remove-link0000"
+        link.symlink_to(outside)
+        lookalike = make_build(tools, ".proton-launcher-notes")
+        build = make_build(tools, "GE-Proton10-1")
+        for path in (part, extract, removing, lookalike, build, outside):
+            os.utime(path, (old, old))
+        os.utime(link, (old, old), follow_symlinks=False)
+
+        entry = self.release_with(f"sha256:{self.sha256}", None)
+        client, _opener = self.client()
+        self.install(entry, client)
+
+        for path in (part, extract, removing):
+            self.assertFalse(path.exists(), path)
+        for path in (fresh, lookalike, build, outside / "proton"):
+            self.assertTrue(path.exists(), path)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(pb.sweep_stale_temp_files(tools), [])
+        self.assertEqual(
+            pb.sweep_stale_temp_files(tools, now=time.time() + 7200), [fresh]
+        )
+
 
 class ExtractionTests(TempDirTest):
     def extract(self, entries, mode: str = "w:gz") -> Path:
@@ -578,6 +633,107 @@ class ExtractionTests(TempDirTest):
     def test_rejects_hardlink_escaping(self):
         self.assert_rejected([("hardlink", "GE-Proton11-12/hard", "../evil")])
 
+    def test_rejects_writing_through_a_symlinked_directory(self):
+        top = "GE-Proton11-12"
+        outside = self.tmp / "evil"
+        outside.mkdir()
+        for target in ("files", "../../evil"):
+            with self.subTest(target=target):
+                with self.assertRaisesRegex(pb.UnsafeArchiveError, "through"):
+                    self.extract(
+                        [
+                            *build_entries(),
+                            ("symlink", f"{top}/sneaky", "files"),
+                            ("file", f"{top}/sneaky/payload", b"x"),
+                        ]
+                        if target == "files"
+                        else [
+                            ("dir", f"{top}/", None),
+                            ("symlink", f"{top}/a", "."),
+                            ("symlink", f"{top}/a/b", target),
+                            ("file", f"{top}/a/b/payload", b"x"),
+                        ]
+                    )
+                shutil.rmtree(self.tmp / "out")
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_rejects_links_that_escape_through_later_links(self):
+        top = "GE-Proton11-12"
+        # Each link looks fine on its own; together "y" points two levels
+        # above the build. The order must not matter.
+        links = [
+            ("symlink", f"{top}/a/b/c/d", "../../.."),
+            ("symlink", f"{top}/a/b/c/y", "d/../../.."),
+        ]
+        for ordered in (links, links[::-1]):
+            with self.subTest(first=ordered[0][1]):
+                with self.assertRaisesRegex(pb.UnsafeArchiveError, "outside"):
+                    self.extract(
+                        [
+                            *build_entries(),
+                            ("dir", f"{top}/a/b/c/", None),
+                            *ordered,
+                        ]
+                    )
+                shutil.rmtree(self.tmp / "out")
+
+    def test_rejects_link_loops_and_replacing_links(self):
+        top = "GE-Proton11-12"
+        cases = {
+            "loop": [
+                ("symlink", f"{top}/l1", "l2"),
+                ("symlink", f"{top}/l2", "l1"),
+            ],
+            "file over link": [
+                ("symlink", f"{top}/x", "proton"),
+                ("file", f"{top}/x", b"x"),
+            ],
+            "hardlink to link": [
+                ("symlink", f"{top}/x", "proton"),
+                ("hardlink", f"{top}/h", f"{top}/x"),
+            ],
+        }
+        for name, extra in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(pb.UnsafeArchiveError):
+                    self.extract([*build_entries(), *extra])
+                shutil.rmtree(self.tmp / "out")
+
+    def test_checks_do_not_depend_on_realpath(self):
+        # CVE-2025-4517 made realpath() stop resolving long link chains.
+        top = "GE-Proton11-12"
+        real = os.path.realpath
+        with patch("os.path.realpath", side_effect=lambda p, **_: os.path.abspath(p)):
+            with self.assertRaises(pb.UnsafeArchiveError):
+                self.extract(
+                    [
+                        *build_entries(),
+                        ("symlink", f"{top}/a", "."),
+                        ("symlink", f"{top}/a/up", ".."),
+                        ("file", f"{top}/a/up/evil", b"x"),
+                    ]
+                )
+        self.assertIs(os.path.realpath, real)
+        self.assertFalse((self.tmp / "evil").exists())
+
+    def test_allows_internal_links_and_symlinked_directories(self):
+        top = "GE-Proton11-12"
+        root = self.extract(
+            [
+                *build_entries(),
+                ("dir", f"{top}/files/lib/wine/", None),
+                ("file", f"{top}/files/lib/wine/ntdll.so", b"so"),
+                ("symlink", f"{top}/files/libdir", "lib"),
+                ("symlink", f"{top}/files/share/fonts", "../lib/wine"),
+                ("symlink", f"{top}/files/dangling", "missing/file"),
+                ("symlink", f"{top}/files/chain", "share/fonts/ntdll.so"),
+                ("hardlink", f"{top}/files/lib/copy.so", f"{top}/files/lib.so"),
+            ]
+        )
+        self.assertEqual((root / "files/libdir/wine/ntdll.so").read_bytes(), b"so")
+        self.assertEqual((root / "files/chain").read_bytes(), b"so")
+        self.assertTrue((root / "files/dangling").is_symlink())
+
     def test_rejects_device_files(self):
         self.assert_rejected([("device", "GE-Proton11-12/dev", None)])
 
@@ -600,17 +756,13 @@ class ExtractionTests(TempDirTest):
 
 
 class ExtractionWithoutTarFilterTests(ExtractionTests):
-    """Python versions without tarfile filters rely on our own checks."""
+    """The launcher's own checks must hold even without tarfile's filter."""
 
     def setUp(self):
         super().setUp()
-        patcher = patch.object(pb, "_HAS_TAR_FILTERS", False)
+        patcher = patch.object(pb, "_TAR_FILTER", "fully_trusted")
         patcher.start()
         self.addCleanup(patcher.stop)
-
-    def test_modes_are_sanitized(self):
-        root = self.extract(build_entries())
-        self.assertEqual((root / "proton").stat().st_mode & 0o7777, 0o755)
 
 
 class InstalledBuildTests(TempDirTest):
@@ -670,6 +822,38 @@ class InstalledBuildTests(TempDirTest):
         self.assertEqual(
             [(plan.source.id, plan.asset.name) for plan in plans],
             [("ge-proton", "GE-Proton11-12-x86_64.tar.gz")],
+        )
+
+    def test_cachyos_variants_are_separate_installs(self):
+        tools = self.target.tools_dir
+        shutil.rmtree(tools / "proton-cachyos-11.0-20261015-slr-x86_64_v3")
+        make_build(
+            tools,
+            "proton-cachyos-11.0-20261015-slr-x86_64",
+            version="cachyos-11.0-20261015-slr",
+        )
+        builds = pb.list_installed(self.target)
+        newest = pb.parse_releases(CACHYOS_RELEASES)[0]
+        v3 = pb.select_asset(CACHYOS, newest, "x86_64_v3")
+        baseline = pb.select_asset(CACHYOS, newest, "x86_64")
+        self.assertIsNone(pb.installed_build_for(CACHYOS, newest, builds, v3))
+        self.assertEqual(
+            pb.installed_build_for(CACHYOS, newest, builds, baseline).directory_name,
+            "proton-cachyos-11.0-20261015-slr-x86_64",
+        )
+        feeds = {
+            CACHYOS.id: pb.ReleaseFeed(CACHYOS.id, (newest,), 0),
+        }
+        self.assertEqual(pb.plan_updates(builds, feeds), [])
+
+        v3_build = make_build(tools, "proton-cachyos-11.0-20261015-slr-x86_64_v3")
+        builds = pb.list_installed(self.target)
+        self.assertEqual(
+            pb.installed_build_for(CACHYOS, newest, builds, v3).path, v3_build
+        )
+        self.assertEqual(
+            pb.installed_build_for(CACHYOS, newest, builds, baseline).directory_name,
+            "proton-cachyos-11.0-20261015-slr-x86_64",
         )
 
     def test_usage_from_config_vdf(self):
@@ -951,6 +1135,178 @@ class DialogSmokeTests(TempDirTest):
         self.assertIn("offline", dialog.status_label.text())
         self.assertFalse(dialog.install_button.isEnabled())
         self.assertEqual(dialog.variants["proton-cachyos"], "x86_64")
+
+    def make_dialog(self, steam: Path, **kwargs):
+        from proton_launcher.proton_manager_dialog import ProtonManagerDialog
+
+        client = pb.ReleaseClient(FakeOpener(), self.tmp / "cache", token="")
+        target = pb.InstallTarget("Native", steam)
+        dialog = ProtonManagerDialog(
+            client=client,
+            cpu_flags=pb.read_cpu_flags(V3_CPUINFO),
+            targets=[target],
+            auto_refresh=False,
+            **kwargs,
+        )
+        self.addCleanup(dialog.deleteLater)
+        return dialog
+
+    def select_installed(self, dialog, name: str) -> None:
+        dialog.tabs.setCurrentIndex(1)
+        tree = dialog.installed_tree
+        for index in range(tree.topLevelItemCount()):
+            item = tree.topLevelItem(index)
+            if item.text(0) == name:
+                item.setSelected(True)
+                return
+        self.fail(f"{name} is not listed")
+
+    def test_remove_shows_launcher_usage_and_refuses_running_builds(self):
+        from PySide6.QtWidgets import QMessageBox
+
+        steam = self.tmp / "Steam"
+        build = make_build(steam / "compatibilitytools.d", "GE-Proton10-1")
+        calls: list[Path] = []
+        running: list[str] = []
+
+        def usage(path: Path) -> list[str]:
+            calls.append(path)
+            return ["Profile 'Default' of Elden Ring"]
+
+        dialog = self.make_dialog(
+            steam, usage_provider=usage, running_provider=lambda _path: running
+        )
+        self.select_installed(dialog, "GE-Proton10-1")
+        shown: list[str] = []
+
+        def answer(box):
+            shown.append(box.text())
+            return QMessageBox.StandardButton.Cancel
+
+        with patch.object(QMessageBox, "exec", answer):
+            dialog.remove_selected()
+        self.assertEqual(calls, [build])
+        self.assertIn("Profile 'Default' of Elden Ring", shown[0])
+        self.assertIn("Proton Launcher uses it", shown[0])
+        self.assertFalse(dialog.is_busy())
+        self.assertTrue(build.is_dir())
+
+        running.append("Elden Ring is running")
+        with (
+            patch.object(QMessageBox, "exec") as confirm,
+            patch.object(QMessageBox, "warning") as warning,
+        ):
+            dialog.remove_selected()
+        confirm.assert_not_called()
+        warning.assert_called_once()
+        self.assertIn("Elden Ring is running", dialog.status_label.text())
+        self.assertFalse(dialog.is_busy())
+        self.assertTrue(build.is_dir())
+
+    def test_closing_waits_for_a_running_removal(self):
+        import threading
+
+        from proton_launcher import proton_manager_dialog as pmd
+
+        steam = self.tmp / "Steam"
+        build = make_build(steam / "compatibilitytools.d", "GE-Proton10-1")
+        dialog = self.make_dialog(steam)
+        self.select_installed(dialog, "GE-Proton10-1")
+        release = threading.Event()
+        real_remove = pmd.remove_build
+
+        def slow_remove(target, path):
+            release.wait(10)
+            real_remove(target, path)
+
+        finished: list[int] = []
+        changed: list[bool] = []
+        dialog.finished.connect(finished.append)
+        dialog.buildsChanged.connect(lambda: changed.append(True))
+        with (
+            patch.object(pmd, "remove_build", slow_remove),
+            patch.object(dialog, "_confirm_remove", return_value=True),
+        ):
+            dialog.remove_selected()
+            self.assertTrue(dialog.is_busy())
+            self.assertFalse(dialog.cancel_button.isEnabled())
+            dialog.reject()
+            self.assertEqual(finished, [])
+            self.assertIn("Closing when this finishes", dialog.status_label.text())
+            release.set()
+            self.wait_idle(dialog)
+        self.assertFalse(build.exists())
+        self.assertEqual(changed, [True])
+        self.assertTrue(dialog.changed)
+        self.assertEqual(finished, [0])
+
+    def test_update_all_reports_unexpected_errors_and_continues(self):
+        from PySide6.QtWidgets import QMessageBox
+
+        from proton_launcher import proton_manager_dialog as pmd
+
+        steam = self.tmp / "Steam"
+        tools = steam / "compatibilitytools.d"
+        make_build(tools, "GE-Proton10-1")
+        make_build(tools, "dwproton-10.0-1-x86_64")
+        dialog = self.make_dialog(steam)
+        dialog.feeds = {
+            source_id: pb.ReleaseFeed(source_id, tuple(pb.parse_releases(raw)), 0)
+            for source_id, raw in FIXTURES.items()
+        }
+        self.assertEqual(
+            [plan.source.id for plan in dialog._update_plans()],
+            ["ge-proton", "dw-proton"],
+        )
+
+        def fake_install(target, source, release, asset, *_args):
+            if source.id == "ge-proton":
+                raise zlib.error("corrupt stream")
+            path = make_build(target.tools_dir, pb.archive_stem(asset.name))
+            return pb.InstallResult(path, ())
+
+        with (
+            patch.object(pmd, "install_release", fake_install),
+            patch.object(QMessageBox, "warning") as warning,
+        ):
+            dialog.update_all()
+            self.wait_idle(dialog)
+        warning.assert_not_called()  # The dialog is not shown.
+        text = dialog.status_label.text()
+        self.assertIn("Installed dwproton-11.0-17-x86_64", text)
+        self.assertIn("GE-Proton11-12: Unexpected error: corrupt stream", text)
+        self.assertTrue(dialog.changed)
+
+    def test_cachyos_variant_rows_do_not_match_the_other_variant(self):
+        steam = self.tmp / "Steam"
+        make_build(
+            steam / "compatibilitytools.d", "proton-cachyos-11.0-20261015-slr-x86_64"
+        )
+        dialog = self.make_dialog(steam)
+        dialog.feeds = {
+            CACHYOS.id: pb.ReleaseFeed(
+                CACHYOS.id, tuple(pb.parse_releases(CACHYOS_RELEASES)), 0
+            )
+        }
+        self.assertEqual(dialog.variants[CACHYOS.id], "x86_64_v3")
+        dialog._populate_available()
+        cachy = dialog.release_tree.topLevelItem(1)
+        newest = cachy.child(0)
+        self.assertEqual(newest.text(3), "Newest, Not installed")
+        newest.setSelected(True)
+        self.assertIsNone(dialog._selected_build())
+        self.assertFalse(dialog.remove_button.isEnabled())
+        self.assertTrue(dialog.install_button.isEnabled())
+
+        dialog.variant_combo.setCurrentIndex(dialog.variant_combo.findData("x86_64"))
+        newest = dialog.release_tree.topLevelItem(1).child(0)
+        self.assertEqual(newest.text(3), "Newest, Installed")
+        newest.setSelected(True)
+        self.assertEqual(
+            dialog._selected_build().directory_name,
+            "proton-cachyos-11.0-20261015-slr-x86_64",
+        )
+        self.assertTrue(dialog.remove_button.isEnabled())
 
 
 if __name__ == "__main__":

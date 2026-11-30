@@ -53,9 +53,31 @@ from PySide6.QtWidgets import (
 )
 
 from .artwork import game_artwork
+from .artwork_dialog import open_artwork_dialog
 from .cli import resolve_game, resolve_profile, short_reference
+from .cli_commands import STOP_COMMANDS, answer_stop_request
 from .desktop_entries import install_entry, remove_entries
+from .diagnostics import DiagnosticContext, profile_executable
+from .diagnostics_dialog import DiagnosticsDialog, select_tab
+from .exit_backup_controller import ExitBackupController
+from .external_library import ExternalLibrary
+from .game_mods_dialog import GameModsDialog
+from .launch_history_dialog import LaunchHistoryController
+from .launch_hooks import HOOK_FIELDS
+from .launch_hooks_controller import LaunchHooks
+from .launch_hooks_ui import ask_import_commands
+from .library_panel import LibraryController
+from .missing_games_dialog import MissingGamesChecker
+from .mod_manager_dialog import ModManagerDialog
 from .models import GameEntry, GameSource, LaunchProfile, ProtonInstallation
+from .new_game_defaults import apply_new_game_defaults
+from .performance import performance_history
+from .performance_dialog import (
+    PerformanceHistoryDialog,
+    PerformanceTracker,
+    last_session_markup,
+)
+from .prefix_storage_dialog import PrefixStorageDialog
 from .prefix_tools import (
     COMMON_VERBS,
     build_protontricks_spec,
@@ -64,7 +86,22 @@ from .prefix_tools import (
     parse_verbs,
 )
 from .process_watcher import find_matching_pids, primary_executable_name
-from .profile_transfer import export_profile, import_profile
+from .profile_prefix import (
+    badge as profile_prefix_badge,
+)
+from .profile_prefix import (
+    launch_prefix,
+    profile_prefix_owners,
+    protontricks_problem,
+    steam_launch_problem,
+)
+from .profile_prefix_ui import ProfilePrefixActions
+from .profile_transfer import (
+    DROPPED_COMMANDS_NOTE,
+    export_profile,
+    exported_commands,
+    import_profile,
+)
 from .profiles import DEFAULT_PROFILE_ID, ConfigStore
 from .proton import (
     discover_protons,
@@ -73,6 +110,7 @@ from .proton import (
     resolve_proton_choice,
 )
 from .proton_manager_dialog import ProtonManagerDialog
+from .proton_update_notice import ProtonUpdateNotifier
 from .protondb import (
     ProtonDBCache,
     game_url,
@@ -80,6 +118,13 @@ from .protondb import (
     protondb_app_id,
     summary_url,
 )
+from .protondb_reports import (
+    profile_from_report,
+    report_base_profile,
+    unique_profile_name,
+)
+from .protondb_tips_dialog import ProtonDBTipsDialog
+from .resources import data_path
 from .runner import (
     build_followup_launch_spec,
     build_launch_spec,
@@ -91,7 +136,12 @@ from .runner import (
 )
 from .runtime_options_dialog import RuntimeOptionsDialog
 from .save_backup_dialog import SaveBackupDialog
-from .save_backups import backup_before_launch, normalize_backup_settings
+from .save_backups import (
+    BackupLocationUnavailable,
+    backup_before_launch,
+    normalize_backup_settings,
+    with_backup_location,
+)
 from .sessions import SessionKind, SessionManager, SessionRecord
 from .settings_dialog import SettingsDialog
 from .steam import (
@@ -102,11 +152,17 @@ from .steam import (
     set_manifest_state_flags,
 )
 from .steam_account_dialog import SteamAccountDialog
-from .steam_accounts import load_account_state, steam_is_running, switch_account
+from .steam_accounts import (
+    load_account_state,
+    steam_client_command,
+    steam_is_running,
+    switch_account,
+)
+from .steam_shortcut_ui import SteamShortcutActions
 from .wemod_bridge import reset_wemod_prefix
 
 ARTWORK_HEIGHT = 64
-APP_ICON = Path(__file__).resolve().parent.parent / "assets" / "proton-launcher.svg"
+APP_ICON = data_path("assets", "proton-launcher.svg")
 RUNTIME_OPTION_FIELDS = (
     "prefer_discrete_gpu",
     "gpu_device",
@@ -128,6 +184,13 @@ RUNTIME_OPTION_FIELDS = (
     "enable_wayland_raw_input",
     "prefer_sdl_input",
     "dxvk_hud",
+    "dxvk_frame_rate",
+    "hide_nvidia_gpu",
+    "vkd3d_config",
+    "vkd3d_feature_level",
+    "dxvk_conf",
+    "dll_overrides",
+    "record_performance",
     "gamescope_window_mode",
     "gamescope_game_width",
     "gamescope_game_height",
@@ -146,6 +209,8 @@ RUNTIME_OPTION_FIELDS = (
     "enable_proton_log",
     "force_large_address_aware",
     "wine_debug",
+    # Configure → Commands (launch_hooks.py).
+    *HOOK_FIELDS,
 )
 
 
@@ -234,10 +299,15 @@ class MainWindow(QMainWindow):
         self._force_quit = False
         self.last_launch_record_id = ""
         self.last_launch_error = ""
+        # Set for the whole of launch(): its pre-launch command and dialogs
+        # process events, which may deliver another launch request.
+        self.launch_in_progress = False
         self.request_session_ids: set[str] = set()
         self.unsaved_playtime_records: list[SessionRecord] = []
         self.playtime_save_failed = False
         self.exit_when_request_sessions_end = False
+        # Created on first use by enter_couch_mode().
+        self.couch_mode = None
 
         self.protondb_network = QNetworkAccessManager(self)
 
@@ -253,9 +323,48 @@ class MainWindow(QMainWindow):
         self.session_poll_signals = _SessionPollSignals(self)
         self.session_poll_signals.polled.connect(self._sessions_polled)
         self.session_poll_pending = False
+        # Save backups after a game exits that its session worker left.
+        self.exit_backups = ExitBackupController(
+            self,
+            settings_for=lambda key: with_backup_location(
+                self.store.data["games"].get(key, {}).get("save_backups", {}),
+                self.store.settings.get("save_backup_location", ""),
+            ),
+            log=self._log,
+            notify=lambda text: (
+                self.tray.showMessage("Proton Launcher", text, QSystemTrayIcon.Warning)
+                if self.tray.isVisible()
+                else None
+            ),
+            mark=self.sessions.mark_exit_backup,
+        )
+        # Pre-launch commands, and post-exit commands the worker left.
+        self.launch_hooks = LaunchHooks(
+            self,
+            records_dir=self.sessions.records_dir,
+            log=self._log,
+            notify=lambda text: (
+                self.tray.showMessage("Proton Launcher", text, QSystemTrayIcon.Warning)
+                if self.tray.isVisible()
+                else None
+            ),
+            backup_busy=lambda key: key in self.exit_backups.running,
+        )
         self.icon_cache: dict[str, QIcon | None] = {}
+        self.performance = PerformanceTracker(self.store, self)
+        self.performance.message.connect(self._log)
+        self.performance.history_changed.connect(self._performance_history_changed)
+        # Launch records, the "Did it work?" bar and Tools > Launch history.
+        self.launch_history = LaunchHistoryController(self)
+        self.performance.history_changed.connect(
+            self.launch_history.performance_changed
+        )
 
+        # Filters, sidebar, tags and notes (library_panel.py); used by _build_ui.
+        self.library = LibraryController(self)
         self._build_ui()
+        # Heroic, Lutris, Bottles and "Add game…" entries (refresh uses it).
+        self.external_library = ExternalLibrary(self)
         self._build_tray()
         self._connect_profile_signals()
         if self.store.read_only:
@@ -266,6 +375,23 @@ class MainWindow(QMainWindow):
             self._log(f"Configuration repair: {issue.path}: {issue.message}")
         self.refresh()
         self.session_timer.start()
+        # Startup notice for new Proton builds (background, once a day).
+        self.proton_update_notifier = ProtonUpdateNotifier(
+            self.store, lambda: list(self.steam_roots), self
+        )
+        self.addToolBarBreak(Qt.TopToolBarArea)
+        self.addToolBar(Qt.TopToolBarArea, self.proton_update_notifier.banner)
+        self.proton_update_notifier.updatesFound.connect(self._proton_updates_found)
+        self.proton_update_notifier.showRequested.connect(self.open_proton_builds)
+        self.proton_update_notifier.schedule()
+        self.addToolBarBreak(Qt.TopToolBarArea)
+        self.addToolBar(Qt.TopToolBarArea, self.launch_history.bar)
+        # Startup check for games whose executable is gone; it waits for the
+        # Heroic, Lutris and Bottles scan and runs off the GUI thread.
+        self.missing_games = MissingGamesChecker(self)
+        self.addToolBarBreak(Qt.TopToolBarArea)
+        self.addToolBar(Qt.TopToolBarArea, self.missing_games.banner)
+        self.missing_games.schedule()
         if not self.sessions.systemd_available:
             self._log(
                 "Warning: user systemd is unavailable; using degraded process-group supervision"
@@ -277,6 +403,15 @@ class MainWindow(QMainWindow):
         settings_action.triggered.connect(self.open_settings)
         switch_account_action = file_menu.addAction("Switch Steam account…")
         switch_account_action.triggered.connect(self.switch_steam_account)
+        file_menu.addSeparator()
+        add_game_action = file_menu.addAction("Add game…")
+        add_game_action.triggered.connect(lambda: self.external_library.add_game())
+        self.remove_game_action = file_menu.addAction("Remove from library")
+        self.remove_game_action.setEnabled(False)
+        self.remove_game_action.setToolTip("Only for games added with Add game…")
+        self.remove_game_action.triggered.connect(
+            lambda: self.external_library.remove_current()
+        )
         file_menu.addSeparator()
         export_action = file_menu.addAction("Export profile…")
         export_action.triggered.connect(self.export_current_profile)
@@ -309,11 +444,34 @@ class MainWindow(QMainWindow):
         self.hide_game_action = view_menu.addAction("Hide this game")
         self.hide_game_action.setCheckable(True)
         self.hide_game_action.toggled.connect(self._set_current_game_hidden)
+        self.library.add_view_actions(view_menu)
+        view_menu.addSeparator()
+        couch_action = view_menu.addAction("Couch mode")
+        couch_action.triggered.connect(self.enter_couch_mode)
         tools_menu = self.menuBar().addMenu("Tools")
+        self.diagnose_action = tools_menu.addAction("Diagnose game…")
+        self.diagnose_action.triggered.connect(self.diagnose_game)
         builds_action = tools_menu.addAction("Proton builds…")
         builds_action.triggered.connect(self.open_proton_builds)
         backups_action = tools_menu.addAction("Save backups…")
         backups_action.triggered.connect(self.open_save_backups)
+        self.protondb_tips_action = tools_menu.addAction("ProtonDB tips…")
+        self.protondb_tips_action.setEnabled(False)
+        self.protondb_tips_action.triggered.connect(self.open_protondb_tips)
+        performance_action = tools_menu.addAction("Performance history…")
+        performance_action.triggered.connect(self.open_performance_history)
+        launch_history_action = tools_menu.addAction("Launch history…")
+        launch_history_action.triggered.connect(
+            lambda _checked=False: self.launch_history.open_history()
+        )
+        self.mod_manager_action = tools_menu.addAction("Set up mod manager…")
+        self.mod_manager_action.triggered.connect(self.open_mod_manager_setup)
+        self.game_mods_action = tools_menu.addAction("Install ReShade / BepInEx…")
+        self.game_mods_action.triggered.connect(self.open_game_mods)
+        storage_action = tools_menu.addAction("Prefix storage…")
+        storage_action.triggered.connect(self.open_prefix_storage)
+        missing_games_action = tools_menu.addAction("Check for missing games…")
+        missing_games_action.triggered.connect(lambda: self.missing_games.check_now())
         prefix_menu = tools_menu.addMenu("Prefix tools")
         for label, callback in (
             ("Winetricks…", self.open_winetricks),
@@ -326,10 +484,26 @@ class MainWindow(QMainWindow):
         tools_menu.addSeparator()
         copy_options = tools_menu.addAction("Copy Steam Launch Options")
         copy_options.triggered.connect(self.copy_steam_launch_options)
+        self.copy_steam_options_action = copy_options
         shortcut_action = tools_menu.addAction("Create desktop shortcut…")
         shortcut_action.triggered.connect(self.create_desktop_shortcut)
         remove_shortcut_action = tools_menu.addAction("Remove desktop shortcuts")
         remove_shortcut_action.triggered.connect(self.remove_desktop_shortcuts)
+        # Custom artwork and non-Steam shortcuts (artwork_dialog.py,
+        # steam_shortcut_ui.py).
+        self.artwork_action = tools_menu.addAction("Set artwork…")
+        self.artwork_action.triggered.connect(
+            lambda _checked=False: open_artwork_dialog(self)
+        )
+        self.steam_shortcuts = SteamShortcutActions(self)
+        self.add_to_steam_action = tools_menu.addAction("Add to Steam…")
+        self.add_to_steam_action.triggered.connect(
+            lambda _checked=False: self.steam_shortcuts.add_current()
+        )
+        remove_from_steam = tools_menu.addAction("Remove from Steam…")
+        remove_from_steam.triggered.connect(
+            lambda _checked=False: self.steam_shortcuts.remove_dialog()
+        )
         tools_menu.addSeparator()
         stop_everything = tools_menu.addAction("Stop all running sessions")
         stop_everything.triggered.connect(self.stop_all_sessions)
@@ -355,6 +529,17 @@ class MainWindow(QMainWindow):
                 self.delete_prefix_action = action
             elif text == "Open prefix":
                 self.open_prefix_action = action
+        # A prefix for the selected profile only (profile_prefix_ui.py).
+        self.profile_prefix_actions = ProfilePrefixActions(self)
+        self.profile_prefix_menu = self.profile_prefix_actions.build_menu(self)
+        self.profile_prefix_button = QToolButton()
+        self.profile_prefix_button.setText("Profile prefix")
+        self.profile_prefix_button.setToolTip(
+            "Test the selected profile in a copy of the prefix, or give it its own"
+        )
+        self.profile_prefix_button.setMenu(self.profile_prefix_menu)
+        self.profile_prefix_button.setPopupMode(QToolButton.InstantPopup)
+        toolbar.addWidget(self.profile_prefix_button)
 
         top = QWidget()
         form = QFormLayout(top)
@@ -371,9 +556,11 @@ class MainWindow(QMainWindow):
         self.favorite_button.setToolTip("Favourite: keep this game at the top")
         self.favorite_button.toggled.connect(self._set_current_game_favorite)
         game_row.addWidget(self.favorite_button)
+        game_row.addWidget(self.library.notes_button)
         self.game_count_label = QLabel()
         self.game_count_label.setStyleSheet("color: palette(mid);")
         game_row.addWidget(self.game_count_label)
+        game_row.addWidget(self.library.filter_button)
         form.addRow("Game", game_row)
 
         game_details_row = QHBoxLayout()
@@ -381,6 +568,14 @@ class MainWindow(QMainWindow):
         self.protondb_button.setEnabled(False)
         self.protondb_button.clicked.connect(self.open_protondb)
         game_details_row.addWidget(self.protondb_button)
+        game_details_row.addWidget(self.library.pcgamingwiki_button)
+        self.protondb_tips_button = QPushButton("Tips…")
+        self.protondb_tips_button.setToolTip(
+            "Proton builds and launch options other players report working"
+        )
+        self.protondb_tips_button.setEnabled(False)
+        self.protondb_tips_button.clicked.connect(self.open_protondb_tips)
+        game_details_row.addWidget(self.protondb_tips_button)
         self.skip_update_button = QPushButton("Skip update")
         self.skip_update_button.setEnabled(False)
         self.skip_update_button.clicked.connect(self.skip_update)
@@ -401,7 +596,28 @@ class MainWindow(QMainWindow):
         library_row.addWidget(self.artwork_label)
         self.playtime_label = QLabel()
         self.playtime_label.setStyleSheet("color: palette(mid);")
-        library_row.addWidget(self.playtime_label, 1)
+        library_text = QVBoxLayout()
+        playtime_row = QHBoxLayout()
+        playtime_row.addWidget(self.playtime_label)
+        self.launch_history_link = QLabel('<a href="history">Launch history…</a>')
+        self.launch_history_link.setToolTip(
+            "Past launches with their settings; compare them with a run that worked"
+        )
+        self.launch_history_link.linkActivated.connect(
+            lambda _link: self.launch_history.open_history()
+        )
+        playtime_row.addWidget(self.launch_history_link)
+        playtime_row.addStretch()
+        library_text.addLayout(playtime_row)
+        self.performance_label = QLabel()
+        self.performance_label.setStyleSheet("color: palette(mid);")
+        self.performance_label.linkActivated.connect(
+            lambda _link: self.open_performance_history()
+        )
+        self.performance_label.hide()
+        library_text.addWidget(self.performance_label)
+        library_text.addWidget(self.library.info_label)
+        library_row.addLayout(library_text, 1)
         form.addRow("", library_widget)
 
         self.proton_combo = QComboBox()
@@ -658,7 +874,7 @@ class MainWindow(QMainWindow):
         splitter.addWidget(editor_scroll)
         splitter.addWidget(log_widget)
         splitter.setSizes([535, 225])
-        self.setCentralWidget(splitter)
+        self.setCentralWidget(self.library.wrap_central(splitter))
         self._followup_mode_changed()
         self._update_session_buttons([])
 
@@ -674,17 +890,18 @@ class MainWindow(QMainWindow):
         )
 
     @staticmethod
-    def _steam_executable(steam_root: Path) -> str | None:
-        executable = shutil.which("steam")
-        if executable:
-            return executable
-        steam_script = steam_root / "steam.sh"
-        return str(steam_script) if steam_script.is_file() else None
+    def _steam_executable(steam_root: Path) -> list[str] | None:
+        """Command that runs the Steam client owning ``steam_root``."""
+        command = steam_client_command(steam_root)
+        program = command[0]
+        if "/" in program:
+            return command if Path(program).is_file() else None
+        return command if shutil.which(program) else None
 
     @staticmethod
-    def _start_steam(executable: str) -> None:
+    def _start_steam(command: list[str]) -> None:
         subprocess.Popen(
-            [executable],
+            command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -775,11 +992,15 @@ class MainWindow(QMainWindow):
         progress.setWindowModality(Qt.ApplicationModal)
         progress.setCancelButton(None)
         progress.setMinimumDuration(0)
+        # Without an explicit show the dialog waits Qt's 4 s delay, and the
+        # processEvents() loop below would leave the main window clickable.
+        progress.show()
+        QApplication.processEvents()
         self._switching_steam_account = True
         try:
             if was_running:
                 shutdown = subprocess.Popen(
-                    [executable, "-shutdown"],
+                    [*executable, "-shutdown"],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -904,6 +1125,11 @@ class MainWindow(QMainWindow):
             self.libraries.extend(
                 discover_libraries(root, settings["custom_libraries"])
             )
+        # "Add game…" entries now; Heroic, Lutris and Bottles games arrive from
+        # a background scan.
+        self.games.extend(
+            self.external_library.games(self.steam_roots, str(selected or ""))
+        )
         self.protons, proton_issues = discover_protons(
             settings["custom_proton_locations"], self.steam_roots, self.libraries
         )
@@ -912,6 +1138,7 @@ class MainWindow(QMainWindow):
             self.protons, settings["default_proton"], self.steam_default_tool
         )
         self.icon_cache.clear()
+        self.library.library_reloaded()
         self._populate_game_combo(selected)
         self.proton_count_label.setText(f"{len(self.protons)} Proton versions")
         for issue in [*issues, *proton_issues]:
@@ -932,6 +1159,8 @@ class MainWindow(QMainWindow):
                 self.protondb_app_ids[game.key] = protondb_app_id(game)
             app_id = self.protondb_app_ids[game.key]
         self.current_protondb_app_id = app_id
+        self.protondb_tips_action.setEnabled(bool(app_id))
+        self.protondb_tips_button.setEnabled(bool(app_id))
         if not app_id:
             self.protondb_button.setText("ProtonDB")
             tooltip = (
@@ -982,6 +1211,7 @@ class MainWindow(QMainWindow):
         elif status == 404:
             self.protondb_cache.put(app_id, None)
         reply.deleteLater()
+        self.library.rating_changed()
 
         game = self.current_game()
         if not game or self.current_protondb_app_id != app_id:
@@ -1006,6 +1236,36 @@ class MainWindow(QMainWindow):
             return
         if not QDesktopServices.openUrl(QUrl(game_url(self.current_protondb_app_id))):
             self.status.setText("Could not open the ProtonDB page")
+
+    def open_protondb_tips(self) -> None:
+        game = self.current_game()
+        app_id = self.current_protondb_app_id
+        if not game or not app_id:
+            return
+        dialog = ProtonDBTipsDialog(game.name, app_id, self.protons, self)
+        try:
+            accepted = dialog.exec() == QDialog.Accepted
+            report = dialog.chosen_report
+            name = dialog.profile_name
+            names = dialog.names
+        finally:
+            dialog.deleteLater()
+        if not accepted or report is None or not self._resolve_profile_switch():
+            return
+        existing = [profile.name for profile in self.store.profiles(game.key)]
+        name = unique_profile_name(name, existing)
+        base = report_base_profile(game, name, self.current_profile)
+        result = profile_from_report(base, report, self.protons, names)
+        # A new ID: never overwrites an existing profile.
+        self.store.put_profile(result.profile)
+        self.game_changed()
+        self.profile_combo.setCurrentIndex(
+            self.profile_combo.findData(result.profile.id)
+        )
+        self.status.setText(f"Created {name} from a ProtonDB report")
+        QMessageBox.information(
+            self, "Profile created", f"Created “{name}”.\n\n{result.summary_text()}"
+        )
 
     def _update_skip_update_button(self, game: GameEntry | None) -> None:
         available = bool(
@@ -1122,14 +1382,7 @@ class MainWindow(QMainWindow):
         if self.named_profile_dirty and self.current_profile:
             # Also fires when the game is unchanged: Refresh and "New profile"
             # re-enter here and would otherwise reload over unsaved edits.
-            old_game = next(
-                (
-                    item
-                    for item in self.games
-                    if item.key == self.current_profile.game_key
-                ),
-                None,
-            )
+            old_game = self._profile_game()
             answer = QMessageBox.question(
                 self,
                 "Unsaved profile",
@@ -1137,15 +1390,21 @@ class MainWindow(QMainWindow):
                 QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
                 QMessageBox.Save,
             )
-            if answer == QMessageBox.Cancel:
+            old_index = self.game_combo.findData(self.current_profile.game_key)
+            if answer == QMessageBox.Cancel and old_index >= 0:
                 self.game_combo.blockSignals(True)
-                self.game_combo.setCurrentIndex(
-                    self.game_combo.findData(self.current_profile.game_key)
-                )
+                self.game_combo.setCurrentIndex(old_index)
                 self.game_combo.blockSignals(False)
+                # The favourite star and the sidebar follow the old game again.
+                self._update_library_widgets(self.current_game())
                 return
-            if answer == QMessageBox.Save and old_game:
-                self._save_current_profile(old_game)
+            if answer in (QMessageBox.Save, QMessageBox.Cancel):
+                # Cancel cannot keep editing a game that is no longer listed,
+                # so it saves rather than dropping the edits.
+                self._save_current_profile(
+                    old_game, game_key=self.current_profile.game_key
+                )
+            self.named_profile_dirty = False
         self.store.data["last_game"] = game.key
         self.game_combo.setToolTip(game.label)
         self._render_console()
@@ -1156,14 +1415,15 @@ class MainWindow(QMainWindow):
             "Default",
             game.key,
             executable=game.shortcut_exe or game.default_executable,
+            arguments=game.default_arguments,
             working_directory=game.shortcut_start_dir,
-            overlay_app_id=(
-                "480" if game.source.value == "shortcut" else str(game.app_id)
-            ),
+            overlay_app_id=game.default_overlay_app_id,
             use_default_proton=not game.default_uses_native_runtime,
             use_native_runtime=game.default_uses_native_runtime,
         )
-        if game.source.value == "shortcut":
+        # Prefixes not created by Steam (shortcuts, other launchers' games)
+        # keep the Proton that created them.
+        if game.source != GameSource.STEAM:
             existing = self.store.data["games"].get(game.key, {})
             override = str(existing.get("prefix_override", ""))
             prefix = (
@@ -1422,9 +1682,10 @@ class MainWindow(QMainWindow):
         name: str | None = None,
         new_id: bool = False,
         game_override: GameEntry | None = None,
+        game_key: str = "",
     ) -> LaunchProfile:
         game = game_override or self.current_game()
-        if not game:
+        if not game and not game_key:
             raise ValueError("Choose a game")
         current = self.current_profile
         followup_mode = str(self.followup_mode_combo.currentData())
@@ -1432,7 +1693,7 @@ class MainWindow(QMainWindow):
         return LaunchProfile(
             id=str(uuid.uuid4()) if new_id or not current else current.id,
             name=name or (current.name if current else "Profile"),
-            game_key=game.key,
+            game_key=game_key or game.key,
             proton_path=(
                 "" if proton_data in {"__default__", "__native__"} else proton_data
             ),
@@ -1470,10 +1731,13 @@ class MainWindow(QMainWindow):
             ),
             followup_arguments=self.followup_arguments_edit.text(),
             followup_run_as_admin=self.followup_admin_checkbox.isChecked(),
+            # No editor field: set by the Profile prefix menu.
+            profile_prefix=current.profile_prefix if current else "",
         )
 
     def _resolved_profile(self, profile: LaunchProfile) -> LaunchProfile:
-        if profile.use_native_runtime:
+        if profile.use_native_runtime or profile.launch_through_steam:
+            # Steam picks its own compatibility tool for a Steam launch.
             return replace(profile, proton_path="")
         if not profile.use_default_proton:
             return profile
@@ -1514,6 +1778,8 @@ class MainWindow(QMainWindow):
         game = self.current_game()
         if not game:
             return
+        if not self._resolve_profile_switch():
+            return
         name, ok = QInputDialog.getText(self, "New profile", "Name")
         if not ok or not name.strip():
             return
@@ -1522,19 +1788,29 @@ class MainWindow(QMainWindow):
             name.strip(),
             game.key,
             executable=game.shortcut_exe or game.default_executable,
+            arguments=game.default_arguments,
             working_directory=game.shortcut_start_dir,
-            overlay_app_id=(
-                "480" if game.source.value == "shortcut" else str(game.app_id)
-            ),
+            overlay_app_id=game.default_overlay_app_id,
             use_default_proton=not game.default_uses_native_runtime,
             use_native_runtime=game.default_uses_native_runtime,
+        )
+        # Settings → New game defaults also apply to a new, blank profile.
+        profile = apply_new_game_defaults(
+            profile, self.store.settings.get("new_game_defaults")
         )
         self.store.put_profile(profile)
         self.game_changed()
         self.profile_combo.setCurrentIndex(self.profile_combo.findData(profile.id))
 
-    def _save_current_profile(self, game_override: GameEntry | None = None) -> None:
-        profile = self._profile_from_ui(game_override=game_override)
+    def _save_current_profile(
+        self, game_override: GameEntry | None = None, game_key: str = ""
+    ) -> None:
+        # Without the game (e.g. its library was removed), the key keeps the
+        # edits in that game's stored profiles.
+        profile = self._profile_from_ui(
+            game_override=game_override,
+            game_key="" if game_override else game_key,
+        )
         self.store.put_profile(profile)
         self.current_profile = profile
         self.named_profile_dirty = False
@@ -1543,6 +1819,32 @@ class MainWindow(QMainWindow):
             self.profile_combo.setItemText(index, profile.name)
         self._update_profile_buttons()
         self.status.setText(f"Saved {profile.name}")
+
+    def _resolve_profile_switch(self) -> bool:
+        """Save or discard unsaved named-profile edits before switching."""
+        if self.autosave_timer.isActive():
+            self._autosave_default()
+        if not (
+            self.named_profile_dirty
+            and self.current_profile
+            and self.current_profile.id != DEFAULT_PROFILE_ID
+        ):
+            return True
+        answer = QMessageBox.question(
+            self,
+            "Unsaved profile",
+            f"Save changes to “{self.current_profile.name}”?",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+            QMessageBox.Save,
+        )
+        if answer == QMessageBox.Cancel:
+            return False
+        if answer == QMessageBox.Save:
+            self._save_current_profile(
+                self._profile_game(), game_key=self.current_profile.game_key
+            )
+        self.named_profile_dirty = False
+        return True
 
     def save_profile(self) -> None:
         if not self.current_profile or self.current_profile.id == DEFAULT_PROFILE_ID:
@@ -1562,6 +1864,10 @@ class MainWindow(QMainWindow):
         if not ok or not name.strip():
             return
         profile = self._profile_from_ui(name.strip(), True)
+        # The copy carries the unsaved edits; settle the original first so
+        # game_changed() does not ask again (or get cancelled half-way).
+        if not self._resolve_profile_switch():
+            return
         self.store.put_profile(profile)
         self.game_changed()
         self.profile_combo.setCurrentIndex(self.profile_combo.findData(profile.id))
@@ -1576,6 +1882,10 @@ class MainWindow(QMainWindow):
             == QMessageBox.Yes
         ):
             self.store.delete_profile(self.current_profile)
+            # The deleted profile's edits must not trigger a "Save changes?"
+            # prompt, which would write it back.
+            self.named_profile_dirty = False
+            self.current_profile = None
             self.game_changed()
 
     def _update_profile_buttons(self) -> None:
@@ -1590,8 +1900,27 @@ class MainWindow(QMainWindow):
 
         ``interactive=False`` is for requests forwarded from another process:
         it never opens a modal dialog, so the caller gets an answer, and it
-        leaves the reason in ``last_launch_error``.
+        leaves the reason in ``last_launch_error``. A launch requested while
+        another one is still starting is refused.
         """
+        if self.launch_in_progress:
+            self._refuse_concurrent_launch(interactive)
+            return False
+        self.launch_in_progress = True
+        try:
+            return self._launch(interactive)
+        finally:
+            self.launch_in_progress = False
+
+    def _refuse_concurrent_launch(self, interactive: bool) -> str:
+        message = "Another launch is already in progress; try again when it finished"
+        self.last_launch_error = message
+        self._log(f"Launch rejected: {message}")
+        if interactive:
+            QMessageBox.warning(self, "Cannot launch", message)
+        return message
+
+    def _launch(self, interactive: bool) -> bool:
         self.last_launch_error = ""
         followup_record = None
         try:
@@ -1619,7 +1948,19 @@ class MainWindow(QMainWindow):
                 self.store.settings["wemod_launcher_path"] = wemod
                 self.store.save()
                 self._update_wemod_status()
-            prefix = self._prefix_for_game(game)
+            # Steam always uses its own compatdata folder, whatever override
+            # this launcher has for direct launches, so it cannot honour a
+            # profile prefix.
+            steam_problem = steam_launch_problem(profile)
+            if steam_problem:
+                raise ValueError(steam_problem)
+            prefix = (
+                game.default_prefix
+                if profile.launch_through_steam
+                else self._prefix_for_game(game, profile)
+            )
+            # Runs the profile's pre-launch command; raises to abort.
+            self.launch_hooks.before_launch(game, profile, prefix)
             if not profile.use_native_runtime and prepare_compatdata_directory(prefix):
                 self._log(f"Created compatibility-data directory: {prefix}", game.key)
             if not profile.use_native_runtime and not self._backup_saves_before_launch(
@@ -1659,6 +2000,8 @@ class MainWindow(QMainWindow):
                 self._register_session(followup_record)
             else:
                 native_session_id = ""
+            # A failed launch leaves an empty folder; log cleanup removes it.
+            performance_dir = self.performance.prepare(profile)
             spec = (
                 build_steam_launch_spec(game, profile)
                 if profile.launch_through_steam
@@ -1668,6 +2011,7 @@ class MainWindow(QMainWindow):
                     prefix,
                     self.store.settings["wemod_launcher_path"],
                     session_id=native_session_id,
+                    performance_dir=performance_dir,
                 )
             )
             record = self.sessions.start(
@@ -1677,15 +2021,33 @@ class MainWindow(QMainWindow):
                 game.name,
                 prefix,
                 steam_managed=profile.launch_through_steam,
+                # Saves live in the prefix only for Proton launches, as for
+                # the before-launch backup.
+                exit_backup_config=(
+                    ""
+                    if profile.use_native_runtime or self.store.read_only
+                    else str(self.store.path)
+                ),
+                post_exit_hook=self.launch_hooks.post_exit_hook(game, profile, prefix),
+            )
+            self.performance.started(
+                performance_dir, record.id, game.key, profile.name, record.started_at
             )
             if followup_record is not None:
                 self.sessions.link_parent(followup_record, record.id)
             self._register_session(record)
+            self.launch_history.record_launch(
+                game, profile, spec, record, performance_dir
+            )
             self._log("$ " + shlex.join([spec.program, *spec.arguments]), game.key)
             self.status.setText(f"Launched {game.name}")
             self.last_launch_record_id = record.id
             self._refresh_sessions()
-            if self.store.settings["auto_hide_after_launch"]:
+            # Couch mode stays open behind the game.
+            if (
+                self.store.settings["auto_hide_after_launch"]
+                and not self.couch_mode_active()
+            ):
                 if QSystemTrayIcon.isSystemTrayAvailable():
                     self.hide()
                     self.tray.showMessage("Proton Launcher", f"Launched {game.name}")
@@ -1706,6 +2068,8 @@ class MainWindow(QMainWindow):
 
     def select_game_and_profile(self, game_reference: str, profile_reference: str):
         """Select a game and profile by command-line style references."""
+        # The game may come from the Heroic/Lutris/Bottles scan still running.
+        self.external_library.wait_for_scan()
         game = resolve_game(self.games, game_reference)
         index = self.game_combo.findData(game.key)
         if index < 0:
@@ -1740,6 +2104,10 @@ class MainWindow(QMainWindow):
         interactive: bool = True,
     ) -> tuple[bool, str]:
         """Launch for the command line or a forwarded instance request."""
+        if self.launch_in_progress:
+            # Checked before selecting: that would switch the window to
+            # another game under the launch that is starting.
+            return False, self._refuse_concurrent_launch(interactive)
         try:
             game, profile = self.select_game_and_profile(
                 game_reference, profile_reference
@@ -1768,7 +2136,20 @@ class MainWindow(QMainWindow):
 
     def handle_instance_request(self, request: dict, reply) -> None:
         """Answer a forwarded request with the real launch result."""
+        if request.get("command") in STOP_COMMANDS:
+            # --stop / --stop-all: stop here so the session list updates.
+            if request.get("command") == "stop":
+                self.external_library.wait_for_scan()
+            answer = answer_stop_request(request, self.games, self.sessions)
+            reply(answer)
+            self._log(f"Command line: {answer['message']}")
+            QTimer.singleShot(0, self._refresh_sessions)
+            return
         game_reference = str(request.get("launch") or "")
+        if request.get("couch") and not game_reference:
+            reply({"ok": True, "message": "Couch mode"})
+            QTimer.singleShot(0, self.enter_couch_mode)
+            return
         if not game_reference:
             reply({"ok": True, "message": "Shown"})
             if request.get("show", True):
@@ -1799,6 +2180,8 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self._quit_keep_sessions)
 
     def _check_request_exit(self, active: list[SessionRecord]) -> None:
+        if self.launch_hooks.pre_launch_running:
+            return
         if not self.exit_when_request_sessions_end or self.isVisible():
             self.exit_when_request_sessions_end = False
             return
@@ -1884,7 +2267,12 @@ class MainWindow(QMainWindow):
         if self.store.read_only:
             # Leave the records uncounted for a run that can save them.
             return
-        for record in self.sessions.take_finished():
+        finished = self.sessions.take_finished()
+        self.exit_backups.sessions_finished(finished)
+        self.launch_hooks.sessions_finished(finished)
+        for record in finished:
+            self.performance.session_finished(record.id, record.game_key)
+            self.launch_history.session_finished(record)
             if record.started_at and record.ended_at >= record.started_at:
                 self.store.record_playtime(
                     record.game_key,
@@ -1908,7 +2296,10 @@ class MainWindow(QMainWindow):
             self.sessions.mark_playtime_counted(record)
         self.unsaved_playtime_records = []
         self._update_library_widgets(self.current_game())
-        if self.store.settings["library_sort"] != "name":
+        if (
+            self.store.settings["library_sort"] != "name"
+            or self.library.needs_refresh_after_play()
+        ):
             self._populate_game_combo(self.game_combo.currentData())
 
     def _refresh_sessions(self) -> None:
@@ -1916,13 +2307,18 @@ class MainWindow(QMainWindow):
 
     def _apply_sessions(self, active: list[SessionRecord]) -> None:
         self._record_finished_sessions()
+        # Before a command-line launch quits: quitting waits for started ones.
+        self.exit_backups.sessions_polled(active)
+        # After the backup the launcher may have just started for a game.
+        self.launch_hooks.sessions_polled(active)
         self._check_request_exit(active)
         previous_selected_active = bool(self._selected_sessions(self.active_sessions))
         self.active_sessions = active
+        self.library.sessions_changed(active)
         for record in active:
             self._register_session(record)
-        self._tail_session_logs()
         active_ids = {record.id for record in active}
+        self._tail_session_logs(active_ids)
         self.session_records = {
             record_id: record
             for record_id, record in self.session_records.items()
@@ -1962,7 +2358,7 @@ class MainWindow(QMainWindow):
         else:
             self.status.setText("Ready")
 
-    def _tail_session_logs(self) -> None:
+    def _tail_session_logs(self, active_ids: set[str] | None = None) -> None:
         for record in self.session_records.values():
             path = Path(record.log_path)
             try:
@@ -1970,7 +2366,12 @@ class MainWindow(QMainWindow):
                     offset = self.log_offsets.get(record.id, 0)
                     handle.seek(offset)
                     data = handle.read()
-                    self.log_offsets[record.id] = handle.tell()
+                still_running = active_ids is None or record.id in active_ids
+                if still_running and len(data) < 65536:
+                    # Hold back a line (or UTF-8 sequence) still being written
+                    # until its newline arrives; flush everything once it ends.
+                    data = data[: data.rfind(b"\n") + 1]
+                self.log_offsets[record.id] = offset + len(data)
                 if data:
                     prefix = {
                         SessionKind.FOLLOWUP.value: "[follow-up] ",
@@ -2032,9 +2433,13 @@ class MainWindow(QMainWindow):
         game = self.current_game()
         if not game:
             return
+        self.stop_game_sessions(game.key)
+
+    def stop_game_sessions(self, game_key: str) -> None:
+        """Stop a game's primary session and follow-ups still waiting for it."""
         active = self.sessions.active()
         for record in active:
-            if record.game_key != game.key:
+            if record.game_key != game_key:
                 continue
             if record.kind == SessionKind.PRIMARY.value:
                 self.sessions.stop(record)
@@ -2043,7 +2448,7 @@ class MainWindow(QMainWindow):
                 "waiting",
             }:
                 self.sessions.stop(record)
-        self._log("Stop Game requested", game.key)
+        self._log("Stop Game requested", game_key)
         self._refresh_sessions()
 
     def stop_followup(self) -> None:
@@ -2074,11 +2479,18 @@ class MainWindow(QMainWindow):
         self._log("Stop all running sessions requested")
         self._refresh_sessions()
 
-    def _prefix_for_game(self, game: GameEntry) -> Path:
-        override = self.store.prefix_override(game.key)
-        return (
-            Path(override).expanduser() if override else game.default_prefix
-        ).resolve(strict=False)
+    def _prefix_for_game(
+        self, game: GameEntry, profile: LaunchProfile | None = None
+    ) -> Path:
+        """The prefix a direct launch uses: the profile's own, else the game's.
+
+        Without ``profile``, the selected profile counts when it belongs to
+        ``game``.
+        """
+        if profile is None and self.current_profile is not None:
+            if self.current_profile.game_key == game.key:
+                profile = self.current_profile
+        return launch_prefix(game, profile, self.store.prefix_override(game.key))
 
     def _update_prefix_badge(self) -> None:
         game = self.current_game()
@@ -2093,8 +2505,16 @@ class MainWindow(QMainWindow):
             return
         prefix = self._prefix_for_game(game)
         metadata = read_prefix_metadata(prefix, self.protons)
-        self.prefix_badge.setText(metadata.badge)
-        details = [f"Prefix: {prefix}"]
+        profile = self.current_profile
+        if profile is not None and profile.game_key != game.key:
+            profile = None
+        elif profile is not None:
+            profile = replace(
+                profile, launch_through_steam=self.steam_launch_checkbox.isChecked()
+            )
+        text, profile_details = profile_prefix_badge(profile, prefix, metadata.badge)
+        self.prefix_badge.setText(text)
+        details = [f"Prefix: {prefix}", *profile_details]
         if metadata.version:
             details.append(f"Recorded version: {metadata.version}")
         if metadata.proton_root:
@@ -2205,6 +2625,13 @@ class MainWindow(QMainWindow):
         choice = QMessageBox(self)
         choice.setWindowTitle("Compatibility-data prefix")
         choice.setText(f"Manage the prefix for {game.name}")
+        profile = self.current_profile
+        if profile is not None and profile.profile_prefix.strip():
+            choice.setInformativeText(
+                f"The profile “{profile.name}” uses its own prefix, so this "
+                "changes the prefix of the game's other profiles only. Use "
+                "Profile prefix to change this profile's."
+            )
         choose_button = choice.addButton(
             "Choose custom prefix…", QMessageBox.AcceptRole
         )
@@ -2347,19 +2774,32 @@ class MainWindow(QMainWindow):
         if path:
             self.followup_target_edit.setText(path)
 
-    def configure_runtime_options(self) -> None:
+    def configure_runtime_options(self, initial_tab: str = "") -> bool:
+        """Edit the launch options; ``initial_tab`` names the tab to show
+        (diagnostics fixes). Returns whether the options were saved."""
+        # QPushButton.clicked supplies a bool.
+        if not isinstance(initial_tab, str):
+            initial_tab = ""
         try:
             profile = self._profile_from_ui()
         except ValueError as error:
             QMessageBox.warning(self, "Cannot configure launch options", str(error))
-            return
+            return False
         try:
             proton_path = self._resolved_profile(profile).proton_path
         except ValueError:
             proton_path = ""
-        dialog = RuntimeOptionsDialog(profile, self, proton_path=proton_path)
+        game = self.current_game()
+        dialog = RuntimeOptionsDialog(
+            profile,
+            self,
+            proton_path=proton_path,
+            install_dir=game.install_dir if game else None,
+        )
+        if initial_tab:
+            select_tab(dialog.tabs, initial_tab)
         if dialog.exec() != QDialog.Accepted:
-            return
+            return False
         values = dialog.values()
         self.runtime_option_values.update(
             {field: values[field] for field in RUNTIME_OPTION_FIELDS if field in values}
@@ -2367,16 +2807,25 @@ class MainWindow(QMainWindow):
         if self.runtime_option_values["enable_hdr"]:
             self.wayland_checkbox.setChecked(True)
         self._field_changed()
+        return True
+
+    def _steam_features(self) -> bool:
+        """Whether Steam launch and overlay apply; not to other launchers' games."""
+        game = self.current_game()
+        return game is None or game.source.is_steam
 
     def _online_fix_toggled(self, checked: bool) -> None:
         if self.loading_profile:
             return
-        if checked and not self.overlay_checkbox.isChecked():
+        if checked and self._steam_features() and not self.overlay_checkbox.isChecked():
             self.overlay_checkbox.setChecked(True)
 
     def _steam_launch_mode_changed(self, *_args) -> None:
         direct = not self.steam_launch_checkbox.isChecked()
-        self.overlay_checkbox.setEnabled(direct)
+        # A ticked box stays enabled so a copied Steam profile can be fixed.
+        self.overlay_checkbox.setEnabled(
+            direct and (self._steam_features() or self.overlay_checkbox.isChecked())
+        )
         for widget, program in (
             (self.gamemode_checkbox, "gamemoderun"),
             (self.mangohud_checkbox, "mangohud"),
@@ -2405,7 +2854,8 @@ class MainWindow(QMainWindow):
             and not self.steam_launch_checkbox.isChecked()
             and not self._native_runtime_selected()
         )
-        self.wemod_checkbox.setEnabled(compatible)
+        # Keep a ticked box enabled so an incompatible choice can be undone.
+        self.wemod_checkbox.setEnabled(compatible or self.wemod_checkbox.isChecked())
         self._update_gamescope_availability()
         self._update_wayland_availability()
 
@@ -2497,7 +2947,15 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "admin_checkbox"):
             return
         native = self._native_runtime_selected()
-        self.steam_launch_checkbox.setEnabled(not native)
+        # Games from other launchers cannot launch through Steam; a ticked box
+        # stays enabled so a copied Steam profile can be fixed.
+        steam = self._steam_features()
+        self.steam_launch_checkbox.setEnabled(
+            not native and (steam or self.steam_launch_checkbox.isChecked())
+        )
+        self.steam_launch_checkbox.setToolTip(
+            "" if steam else "Only for Steam games and non-Steam shortcuts"
+        )
         self.admin_checkbox.setEnabled(not native)
         self.followup_admin_checkbox.setEnabled(
             not native and self.followup_mode_combo.currentData() == "executable"
@@ -2519,35 +2977,14 @@ class MainWindow(QMainWindow):
         return self.store.data["games"].get(game.key, {})
 
     def _populate_game_combo(self, selected: str | None = None) -> None:
-        settings = self.store.settings
-        show_hidden = settings["show_hidden_games"]
-        sort = settings["library_sort"]
         current = selected if selected is not None else self.game_combo.currentData()
-
-        def sort_key(game: GameEntry):
-            meta = self._game_metadata(game)
-            name = game.name.casefold()
-            if sort == "recent":
-                return (not meta.get("favorite"), -meta.get("last_played", 0), name)
-            if sort == "playtime":
-                return (
-                    not meta.get("favorite"),
-                    -meta.get("playtime_seconds", 0),
-                    name,
-                )
-            return (not meta.get("favorite"), name)
-
         hidden_count = sum(
             1 for game in self.games if self._game_metadata(game).get("hidden")
         )
-        visible = [
-            game
-            for game in self.games
-            if show_hidden
-            or not self._game_metadata(game).get("hidden")
-            or game.key == current
-        ]
-        visible.sort(key=sort_key)
+        # library_view's order and filters, shared with couch mode. The
+        # selected game stays listed when hidden or filtered out, so unsaved
+        # profile edits are never dropped by a silent switch.
+        visible = self.library.ordered_games(current)
         self.game_combo.blockSignals(True)
         self.game_combo.clear()
         for game in visible:
@@ -2555,8 +2992,12 @@ class MainWindow(QMainWindow):
             label = game.label
             if meta.get("favorite"):
                 label += "  ★"
+            if meta.get("notes"):
+                label += "  ✎"
             if meta.get("hidden"):
                 label += "  (hidden)"
+            if self.library.outside_filter(game):
+                label += "  (outside filter)"
             icon = self._game_icon(game)
             if icon is not None:
                 self.game_combo.addItem(icon, label, game.key)
@@ -2565,10 +3006,8 @@ class MainWindow(QMainWindow):
         index = self.game_combo.findData(current)
         self.game_combo.setCurrentIndex(index if index >= 0 else (0 if visible else -1))
         self.game_combo.blockSignals(False)
-        count = f"{len(self.games)} games"
-        if hidden_count:
-            count += f" ({hidden_count} hidden)"
-        self.game_count_label.setText(count)
+        self.library.games_listed(visible, self.game_combo.currentData())
+        self.game_count_label.setText(self.library.count_text(visible, hidden_count))
 
     def _game_icon(self, game: GameEntry) -> QIcon | None:
         if game.key not in self.icon_cache:
@@ -2587,6 +3026,10 @@ class MainWindow(QMainWindow):
             widget.setEnabled(game is not None)
             widget.blockSignals(False)
         self.favorite_button.setText("★" if meta.get("favorite") else "☆")
+        if hasattr(self, "external_library"):
+            self.external_library.update_actions(game)
+        self._update_performance_label(meta)
+        self.library.game_selected(game)
         if not game:
             self.playtime_label.setText("")
             self.artwork_label.hide()
@@ -2613,6 +3056,29 @@ class MainWindow(QMainWindow):
             self.artwork_label.setPixmap(scaled)
             self.artwork_label.setFixedSize(scaled.size())
             self.artwork_label.show()
+
+    def _update_performance_label(self, meta: dict) -> None:
+        markup = last_session_markup(meta)
+        self.performance_label.setText(markup)
+        self.performance_label.setVisible(bool(markup))
+
+    def _performance_history_changed(self, game_key: str) -> None:
+        game = self.current_game()
+        if game and game.key == game_key:
+            self._update_performance_label(self._game_metadata(game))
+
+    def open_performance_history(self) -> None:
+        game = self.current_game()
+        if not game:
+            QMessageBox.information(self, "Performance history", "Choose a game")
+            return
+        PerformanceHistoryDialog(
+            game.name,
+            performance_history(self._game_metadata(game)),
+            self,
+            game_key=game.key,
+            launch_history=self.launch_history.tracker,
+        ).exec()
 
     def _set_game_flag(self, key: str, value: bool) -> None:
         game = self.current_game()
@@ -2641,13 +3107,131 @@ class MainWindow(QMainWindow):
         self.store.save()
         self._populate_game_combo()
 
+    def enter_couch_mode(self, *_args) -> None:
+        """Show the full-screen library for keyboard and gamepad use."""
+        from .couch_mode import CouchModeController
+
+        if self.couch_mode is None:
+            self.couch_mode = CouchModeController(self)
+        self.couch_mode.enter()
+
+    def couch_mode_active(self) -> bool:
+        return self.couch_mode is not None and self.couch_mode.active
+
     # Proton builds and save backups.
 
-    def open_proton_builds(self) -> None:
-        dialog = ProtonManagerDialog(self.steam_roots, self)
+    def open_proton_builds(self, highlight=None) -> None:
+        # QAction.triggered supplies a bool; the update notice passes updates.
+        dialog = ProtonManagerDialog(
+            self.steam_roots,
+            self,
+            usage_provider=self._proton_build_usage,
+            running_provider=self._proton_build_processes,
+            highlight=highlight if isinstance(highlight, list) else None,
+        )
+        changed = False
+
+        def mark_changed() -> None:
+            nonlocal changed
+            changed = True
+
+        dialog.buildsChanged.connect(mark_changed)
         dialog.exec()
-        if dialog.changed:
+        if changed or dialog.changed:
             self.refresh()
+
+    def _proton_updates_found(self, updates: list) -> None:
+        message = self.proton_update_notifier.banner.label.text()
+        self._log(message)
+        if self.tray.isVisible():
+            self.tray.showMessage("Proton Launcher", message)
+
+    def _proton_build_usage(self, build: Path) -> list[str]:
+        """Launcher profiles and settings that run Proton from ``build``."""
+        root = build.resolve(strict=False)
+
+        def inside(path: str) -> bool:
+            if not path:
+                return False
+            resolved = Path(path).expanduser().resolve(strict=False)
+            return resolved == root or resolved.is_relative_to(root)
+
+        default_path = str(self.default_proton.launcher) if self.default_proton else ""
+        names = {game.key: game.name for game in self.games}
+        uses: list[str] = []
+        configured = self.store.settings["default_proton"]
+        if configured.get("mode") == "explicit" and inside(configured.get("path", "")):
+            uses.append("The launcher's default Proton")
+        for key, data in self.store.data["games"].items():
+            for item in data.get("profiles", {}).values():
+                profile = LaunchProfile.from_dict(item)
+                if profile.use_native_runtime or profile.launch_through_steam:
+                    continue
+                path = (
+                    default_path if profile.use_default_proton else profile.proton_path
+                )
+                if inside(path):
+                    uses.append(
+                        f"Profile “{profile.name}” of "
+                        + names.get(
+                            key,
+                            f"a game no longer listed (ID {key.rsplit(':', 1)[-1]})",
+                        )
+                        + (" (via the default)" if profile.use_default_proton else "")
+                    )
+        return uses
+
+    @staticmethod
+    def _proton_build_processes(build: Path) -> list[str]:
+        """Running processes started from ``build`` (Proton, Wine, tools)."""
+        root = str(build.resolve(strict=False))
+        prefixes = {root + "/", str(build).rstrip("/") + "/"}
+        found: list[str] = []
+        for process in Path("/proc").iterdir():
+            if not process.name.isdigit():
+                continue
+            try:
+                arguments = (process / "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            for raw in arguments[:2]:
+                value = raw.decode(errors="replace")
+                if any(value.startswith(prefix) for prefix in prefixes):
+                    found.append(f"Process {process.name}: {Path(value).name}")
+                    break
+        return found
+
+    def open_prefix_storage(self) -> None:
+        games = self.store.data["games"]
+        overrides = {
+            key: str(data["prefix_override"])
+            for key, data in games.items()
+            if isinstance(data, dict) and data.get("prefix_override")
+        }
+        dialog = PrefixStorageDialog(
+            self.games,
+            overrides,
+            self.libraries,
+            self.protons,
+            self,
+            steam_roots=self.steam_roots,
+            sessions_provider=self.sessions.active,
+            # The effective folder, as the Save Backups dialog uses.
+            backup_settings=lambda key: with_backup_location(
+                games.get(key, {}).get("save_backups", {}),
+                self.store.settings.get("save_backup_location", ""),
+            ),
+            profile_prefixes=profile_prefix_owners(
+                games,
+                {game.key: game.name for game in self.games},
+                self.profile_prefix_actions.managed_root,
+            ),
+        )
+        dialog.exec()
+        for line in dialog.log:
+            self._log(line)
+        if dialog.changed:
+            self._update_prefix_badge()
 
     def _save_backup_settings(self, game: GameEntry) -> dict:
         return normalize_backup_settings(
@@ -2672,6 +3256,13 @@ class MainWindow(QMainWindow):
             restore_disabled_reason=(
                 "Stop the game before restoring saves" if running else ""
             ),
+            # A forwarded launch request can start the game while it is open.
+            is_game_running=lambda: any(
+                record.game_key == game.key
+                and record.kind in {SessionKind.PRIMARY.value, SessionKind.TOOL.value}
+                for record in self.sessions.active()
+            ),
+            global_location=self.store.settings.get("save_backup_location", ""),
         )
         if dialog.exec() != QDialog.Accepted:
             return
@@ -2686,9 +3277,19 @@ class MainWindow(QMainWindow):
         if not settings["backup_before_launch"]:
             return True
         self.status.setText(f"Backing up saves for {game.name}…")
+        settings = with_backup_location(
+            settings, self.store.settings.get("save_backup_location", "")
+        )
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             backup = backup_before_launch(game.key, settings, prefix)
+        except BackupLocationUnavailable as error:
+            # The backup folder is gone (unmounted drive), not the saves:
+            # warn without blocking the launch.
+            QApplication.restoreOverrideCursor()
+            self._log(f"Save backup skipped: {error}", game.key)
+            self.status.setText(f"Save backup skipped for {game.name}")
+            return True
         except (ValueError, OSError) as error:
             QApplication.restoreOverrideCursor()
             if not interactive:
@@ -2712,6 +3313,198 @@ class MainWindow(QMainWindow):
             )
         return True
 
+    def diagnose_game(self) -> None:
+        """Check the selected game and profile; the checks run off this thread."""
+        if not self.current_game():
+            QMessageBox.information(self, "Diagnose game", "Choose a game first")
+            return
+        try:
+            context = self.diagnostics_context()
+        except ValueError as error:
+            QMessageBox.warning(self, "Diagnose game", str(error))
+            return
+        previous = getattr(self, "diagnostics_dialog", None)
+        if previous is not None:
+            # Its checks keep running safely; only the window goes away.
+            previous.close()
+            previous.deleteLater()
+        self.diagnostics_dialog = DiagnosticsDialog(context, self, host=self)
+        self.diagnostics_dialog.show()
+
+    # Diagnostics fixes (diagnostics_dialog.DiagnosticsFixHost). Fixes edit the
+    # profile in the editor like the user would; ``game_key`` and
+    # ``profile_id`` make sure the editor still shows the diagnosed profile.
+
+    def _diagnosed_game(self, game_key: str, profile_id: str) -> GameEntry:
+        game = self.current_game()
+        if not game:
+            raise ValueError("Choose a game")
+        if game_key and (
+            game.key != game_key
+            or not self.current_profile
+            or self.current_profile.id != profile_id
+        ):
+            raise ValueError(
+                "The main window shows another game or profile now. Select the "
+                "diagnosed one again and run the checks again."
+            )
+        return game
+
+    def diagnostics_context(
+        self, game_key: str = "", profile_id: str = ""
+    ) -> DiagnosticContext:
+        game = self._diagnosed_game(game_key, profile_id)
+        profile = self._profile_from_ui()
+        proton_error = ""
+        try:
+            profile = self._resolved_profile(profile)
+        except ValueError as error:
+            proton_error = str(error)
+        return DiagnosticContext(
+            game,
+            profile,
+            self._prefix_for_game(game, profile),
+            list(self.protons),
+            proton_error,
+            self.sessions.records_dir,
+        )
+
+    def diagnostics_apply_profile_values(
+        self, game_key: str, profile_id: str, values: dict[str, object]
+    ) -> None:
+        self._diagnosed_game(game_key, profile_id)
+        checkboxes = {
+            "enable_gamescope": self.gamescope_checkbox,
+            "enable_gamemode": self.gamemode_checkbox,
+            "enable_mangohud": self.mangohud_checkbox,
+        }
+        unknown = set(values) - set(RUNTIME_OPTION_FIELDS) - set(checkboxes)
+        if unknown:
+            raise ValueError(f"Cannot change {', '.join(sorted(unknown))} here")
+        for field, value in values.items():
+            if field in checkboxes:
+                checkboxes[field].setChecked(bool(value))
+            else:
+                self.runtime_option_values[field] = value
+        self._field_changed()
+
+    def diagnostics_open_runtime_options(
+        self, game_key: str, profile_id: str, tab: str
+    ) -> bool:
+        self._diagnosed_game(game_key, profile_id)
+        return self.configure_runtime_options(tab)
+
+    def diagnostics_run_winetricks(
+        self, game_key: str, profile_id: str, verbs: list[str]
+    ) -> None:
+        self._diagnosed_game(game_key, profile_id)
+        game, profile, prefix = self._tool_context()
+        spec = build_winetricks_spec(profile.proton_path, prefix, list(verbs))
+        self._start_tool_session(game, spec, "Winetricks " + " ".join(verbs))
+
+    # Mod managers.
+
+    def open_mod_manager_setup(self) -> None:
+        try:
+            game, profile, prefix = self._tool_context()
+        except ValueError as error:
+            QMessageBox.warning(self, "Set up mod manager", str(error))
+            return
+        proton_path = profile.proton_path or (
+            str(self.default_proton.launcher) if self.default_proton else ""
+        )
+        dialog = ModManagerDialog(
+            game,
+            self._profile_from_ui(),
+            proton_path,
+            prefix,
+            self,
+            existing_profiles=lambda: self.store.profiles(game.key),
+            save_profile=self.store.put_profile,
+            # Called on the dialog's worker thread; SessionManager locks.
+            active_prefixes=lambda: [item.prefix for item in self.sessions.active()],
+            start_installer=lambda spec, label: self._start_tool_session(
+                game, spec, label
+            ),
+            session_active=self.sessions.is_active,
+            stop_session=self.sessions.stop,
+        )
+        dialog.exec()
+        created = dialog.profile
+        if created is None or self.current_game() is not game:
+            return
+        if not self._resolve_profile_switch():
+            return
+        self.store.game_data(game.key)["last_profile_id"] = created.id
+        self.game_changed()
+
+    # ReShade and BepInEx (game_mods.py).
+
+    def open_game_mods(self) -> None:
+        try:
+            game, profile, prefix = self._tool_context()
+        except ValueError as error:
+            QMessageBox.warning(self, "ReShade and BepInEx", str(error))
+            return
+        current = self.current_profile
+        if current is None or current.game_key != game.key:
+            QMessageBox.warning(self, "ReShade and BepInEx", "Choose a profile first")
+            return
+        executable = profile_executable(profile, game)
+        if executable and not Path(executable).is_absolute() and game.install_dir:
+            executable = str(game.install_dir / executable)
+
+        def install_components(verbs: list[str]) -> None:
+            spec = build_winetricks_spec(profile.proton_path, prefix, verbs)
+            self._start_tool_session(game, spec, "Winetricks " + " ".join(verbs))
+
+        dialog = GameModsDialog(
+            game,
+            current.id,
+            prefix,
+            executable,
+            self,
+            # Called on the dialog's worker thread; SessionManager locks.
+            game_running=lambda path: self._game_files_in_use(game, prefix, path),
+            update_overrides=lambda profile_id, transform: (
+                self._update_dll_overrides(game.key, profile_id, transform)
+            ),
+            install_components=install_components,
+        )
+        dialog.exec()
+
+    def _game_files_in_use(
+        self, game: GameEntry, prefix: Path, executable: Path
+    ) -> bool:
+        if any(item.game_key == game.key for item in self.sessions.active()):
+            return True
+        try:
+            return bool(find_matching_pids(executable.name, prefix))
+        except OSError, ValueError:
+            return False
+
+    def _update_dll_overrides(self, game_key: str, profile_id: str, transform) -> bool:
+        """Change a profile's structured DLL overrides, stored and on screen."""
+        found = False
+        stored = self.store.game_data(game_key)["profiles"].get(profile_id)
+        if isinstance(stored, dict):
+            stored["dll_overrides"] = transform(dict(stored.get("dll_overrides") or {}))
+            self.store.save()
+            found = True
+        current = self.current_profile
+        if current is not None and (current.game_key, current.id) == (
+            game_key,
+            profile_id,
+        ):
+            # Last, so the dialog records the change against what is shown.
+            overrides = transform(
+                dict(self.runtime_option_values.get("dll_overrides") or {})
+            )
+            self.runtime_option_values["dll_overrides"] = overrides
+            current.dll_overrides = dict(overrides)
+            found = True
+        return found
+
     # Prefix tools.
 
     def _tool_context(self) -> tuple[GameEntry, LaunchProfile, Path]:
@@ -2721,9 +3514,9 @@ class MainWindow(QMainWindow):
         profile = self._resolved_profile(self._profile_from_ui())
         if profile.use_native_runtime:
             raise ValueError("Prefix tools need a Proton profile")
-        return game, profile, self._prefix_for_game(game)
+        return game, profile, self._prefix_for_game(game, profile)
 
-    def _start_tool_session(self, game: GameEntry, spec, label: str) -> None:
+    def _start_tool_session(self, game: GameEntry, spec, label: str) -> SessionRecord:
         record = self.sessions.start(
             SessionKind.TOOL, spec, game.key, game.name, self._prefix_for_game(game)
         )
@@ -2732,6 +3525,7 @@ class MainWindow(QMainWindow):
             f"{label}: $ " + shlex.join([spec.program, *spec.arguments]), game.key
         )
         self._refresh_sessions()
+        return record
 
     def open_winetricks(self) -> None:
         try:
@@ -2780,6 +3574,10 @@ class MainWindow(QMainWindow):
             game = self.current_game()
             if not game:
                 raise ValueError("Choose a game")
+            # Protontricks only knows Steam's prefix for the game.
+            problem = protontricks_problem(self.current_profile)
+            if problem:
+                raise ValueError(problem)
             self._start_tool_session(
                 game, build_protontricks_spec(game), "Protontricks"
             )
@@ -2850,15 +3648,23 @@ class MainWindow(QMainWindow):
             return
         try:
             document = json.loads(Path(path).read_text(encoding="utf-8"))
+            # Host commands run code: show them and import only on request.
+            commands = exported_commands(document)
+            keep_commands = ask_import_commands(self, commands)
+            if keep_commands is None:
+                return
             profile, notes = import_profile(
                 document,
                 game,
                 {item.name for item in self.store.profiles(game.key)},
                 self.protons,
+                keep_commands=keep_commands,
             )
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "Cannot import the profile", str(error))
             return
+        if commands:
+            notes = [n for n in notes if not n.startswith(DROPPED_COMMANDS_NOTE)]
         if notes:
             answer = QMessageBox.question(
                 self,
@@ -2933,10 +3739,15 @@ class MainWindow(QMainWindow):
         try:
             profile = self._profile_from_ui()
             environment = parse_environment_text(profile.environment_text)
-            if profile.apply_online_fix:
-                from .models import DEFAULT_NON_STEAM_WINEDLLOVERRIDES
+            from .dll_overrides import game_dll_overrides
 
-                environment["WINEDLLOVERRIDES"] = DEFAULT_NON_STEAM_WINEDLLOVERRIDES
+            overrides = game_dll_overrides(
+                profile.dll_overrides,
+                environment.get("WINEDLLOVERRIDES"),
+                profile.apply_online_fix,
+            )
+            if overrides is not None:
+                environment["WINEDLLOVERRIDES"] = overrides
             assignments = [
                 f"{name}={shlex.quote(value)}" for name, value in environment.items()
             ]
@@ -2980,9 +3791,48 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def _resolve_unsaved_profile(self) -> bool:
+        """Ask about unsaved named-profile edits; False means stay open."""
+        if not (
+            self.named_profile_dirty
+            and self.current_profile
+            and self.current_profile.id != DEFAULT_PROFILE_ID
+        ):
+            return True
+        answer = QMessageBox.question(
+            self,
+            "Unsaved profile",
+            f"Save changes to “{self.current_profile.name}” before quitting?",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+            QMessageBox.Save,
+        )
+        if answer == QMessageBox.Cancel:
+            return False
+        if answer == QMessageBox.Save:
+            try:
+                self._save_current_profile(
+                    self._profile_game(), game_key=self.current_profile.game_key
+                )
+            except ValueError as error:
+                QMessageBox.warning(self, "Cannot save profile", str(error))
+                return False
+        self.named_profile_dirty = False
+        return True
+
+    def _profile_game(self) -> GameEntry | None:
+        """The game the loaded profile belongs to, even if no longer listed."""
+        if not self.current_profile:
+            return None
+        return next(
+            (item for item in self.games if item.key == self.current_profile.game_key),
+            None,
+        )
+
     def _flush_pending_state(self) -> None:
         if self.autosave_timer.isActive():
             self._autosave_default()
+        # Finish pending launch history writes before the window goes away.
+        self.launch_history.wait()
         try:
             self.store.save()
         except OSError as error:
@@ -2996,11 +3846,15 @@ class MainWindow(QMainWindow):
             self._quitting_from_menu = False
 
     def _quit_keep_sessions(self) -> None:
+        if not self._resolve_unsaved_profile():
+            return
         self._flush_pending_state()
         self._force_quit = True
         QApplication.quit()
 
     def _stop_and_quit(self) -> None:
+        if not self._resolve_unsaved_profile():
+            return
         self._flush_pending_state()
         self.sessions.stop_all()
         self._force_quit = True
@@ -3013,6 +3867,10 @@ class MainWindow(QMainWindow):
             return
         active = self.sessions.active()
         if not active:
+            if not self._resolve_unsaved_profile():
+                event.ignore()
+                return
+            self._flush_pending_state()
             event.accept()
             QTimer.singleShot(0, QApplication.quit)
             return
@@ -3057,6 +3915,10 @@ class MainWindow(QMainWindow):
             self.hide()
             event.ignore()
             return
+        if not self._resolve_unsaved_profile():
+            event.ignore()
+            return
+        self._flush_pending_state()
         if behavior == "stop-and-exit":
             self.sessions.stop_all()
         event.accept()

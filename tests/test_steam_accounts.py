@@ -115,6 +115,40 @@ class SteamAccountTests(unittest.TestCase):
             (self.registry.parent / "registry.vdf.proton-launcher.bak").is_file()
         )
 
+    def test_reads_and_writes_keys_in_any_case(self):
+        (self.steam_root / "config" / "loginusers.vdf").write_text(
+            LOGINUSERS.replace('"users"', '"Users"')
+            .replace('"AccountName"', '"accountname"')
+            .replace('"AutoLogin" "1"', '"autologin" "1"')
+            .replace('"AutoLogin" "0"', '"autologin" "0"')
+        )
+        self.registry.write_text(
+            REGISTRY.replace('"Valve"', '"valve"').replace('"Steam"', '"steam"')
+        )
+        (self.steam_root / "config" / "config.vdf").write_text(
+            CONFIG.replace('"Software"', '"software"').replace(
+                '"DisableShaderCache" "0"', '"DisableShaderCache" "1"'
+            )
+        )
+
+        state = load_account_state(self.steam_root, self.registry)
+
+        self.assertEqual([a.account_name for a in state.accounts], ["alice", "bob"])
+        self.assertEqual(state.current_steam_id, "100")
+        self.assertTrue(state.shader_cache_disabled)
+
+        switch_account(self.steam_root, "200", True, self.registry)
+
+        users = self._load(self.steam_root / "config" / "loginusers.vdf")["Users"]
+        self.assertEqual(users["100"]["autologin"], "0")
+        self.assertEqual(users["200"]["autologin"], "1")
+        self.assertNotIn("AutoLogin", users["200"])
+        steam = self._load(self.registry)["Registry"]["HKCU"]["Software"]["valve"]
+        self.assertEqual(steam["steam"]["AutoLoginUser"], "bob")
+        self.assertEqual(
+            load_account_state(self.steam_root, self.registry).current_steam_id, "200"
+        )
+
     def test_unknown_account_does_not_modify_steam_files(self):
         paths = (
             self.steam_root / "config" / "loginusers.vdf",
@@ -138,6 +172,32 @@ class SteamAccountTests(unittest.TestCase):
             "ShaderCacheManager"
         ]
         self.assertEqual(shader["DisableShaderCache"], "1")
+
+    def test_shader_cache_edit_keeps_repeated_keys_elsewhere(self):
+        config = self.steam_root / "config" / "config.vdf"
+        repeated = '"CDN"\n{\n\t"server" "a"\n\t"server" "b"\n}\n// note\n'
+        original = CONFIG + repeated
+        config.write_text(original)
+
+        switch_account(self.steam_root, "200", True, self.registry)
+
+        self.assertEqual(
+            config.read_text(),
+            original.replace('"DisableShaderCache" "0"', '"DisableShaderCache" "1"'),
+        )
+
+    def test_refuses_to_add_shader_cache_setting_over_repeated_keys(self):
+        config = self.steam_root / "config" / "config.vdf"
+        original = (
+            CONFIG.replace('"DisableShaderCache" "0"\n', "")
+            + '"CDN"\n{\n\t"server" "a"\n\t"server" "b"\n}\n'
+        )
+        config.write_text(original)
+
+        with self.assertRaisesRegex(ValueError, "repeated settings"):
+            switch_account(self.steam_root, "200", True, self.registry)
+
+        self.assertEqual(config.read_text(), original)
 
     def test_creates_missing_shader_cache_manager_object(self):
         config = self.steam_root / "config" / "config.vdf"

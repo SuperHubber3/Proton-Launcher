@@ -1,0 +1,31 @@
+pkgbase = proton-launcher-git
+	pkgdesc = Run Windows games, tools, and trainers in Steam Proton prefixes
+	pkgver = 1.0.0.r10.g6b512a7
+	pkgrel = 1
+	url = https://github.com/SuperHubber3/Proton-Launcher
+	arch = x86_64
+	license = GPL-3.0-only
+	makedepends = git
+	makedepends = python-build
+	makedepends = python-installer
+	makedepends = python-setuptools
+	makedepends = python-wheel
+	depends = python>=3.14
+	depends = pyside6
+	depends = python-vdf
+	optdepends = gamemode: GameMode switch
+	optdepends = mangohud: MangoHud overlay and frame-time logs
+	optdepends = gamescope: Gamescope switch and couch-mode session
+	optdepends = winetricks: run winetricks in a prefix
+	optdepends = protontricks: run protontricks for Steam games
+	optdepends = 7zip: unpack Mod Organizer 2 releases
+	optdepends = zstd: unpack .tar.zst Proton builds when Python lacks compression.zstd
+	optdepends = vulkan-tools: vulkaninfo for Diagnose game
+	provides = proton-launcher
+	conflicts = proton-launcher
+	options = !strip
+	options = !debug
+	source = proton-launcher::git+https://github.com/SuperHubber3/Proton-Launcher.git
+	sha256sums = SKIP
+
+pkgname = proton-launcher-git

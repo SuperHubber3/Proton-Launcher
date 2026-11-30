@@ -3,40 +3,67 @@
 
 Per-game settings are a plain JSON-serialisable dict::
 
-    {"paths": [str, ...], "backup_before_launch": bool, "keep": int}
+    {"paths": [str, ...], "backup_before_launch": bool, "keep": int,
+     "location": str, "backup_after_exit": bool}
+
+``location`` is optional; it overrides the global backup folder for one game.
+``backup_after_exit`` is optional and kept only when true; it backs the saves
+up when a game session ends (see :mod:`proton_launcher.exit_backups`).
 
 Each path is either a host path (absolute or starting with ``~``) or a Windows
 path inside the prefix: ``%USERPROFILE%\\...``, ``%APPDATA%\\...``,
 ``%LOCALAPPDATA%\\...``, ``%LOCALAPPDATA%Low\\...``, ``%PUBLIC%\\...``,
 ``%PROGRAMDATA%\\...`` or ``C:\\...``. The Windows user is always ``steamuser``.
 
-Backups are zip files in ``$XDG_DATA_HOME/proton-launcher/save-backups/<game>/``.
+Backups are zip files in ``$XDG_DATA_HOME/proton-launcher/save-backups/<game>/``
+unless the user chose another folder (a :class:`BackupLocation`), typically one a
+sync tool such as Syncthing, Nextcloud, or Dropbox shares between computers. In
+a chosen folder:
+
+- Game folders are named ``<source>-<app id>`` so every computer uses the same
+  one, and archive names end in ``@<machine>`` (see :func:`machine_tag`) so two
+  computers never write the same name.
+- Backups from every computer are listed and can be restored. Unreadable
+  archives from other computers (still syncing) and sync-tool temporary or
+  conflict files are ignored.
+- The folder is never created. When it is missing, or empty and unmarked (an
+  unmounted drive's mount point), backups fail with
+  :class:`BackupLocationUnavailable`.
 Every archive stores each saved path under its own top-level folder and a
 ``manifest.json`` describing the entries, so a restore never depends on the
 current settings to find out where the data belongs.
 
-Pruning keeps the ``keep`` newest backups. Automatic backups (``before-launch``
-and ``before-restore``) are removed oldest first. Manual backups are removed
+Pruning keeps the ``keep`` newest backups made on this computer; other
+computers' backups are never pruned. Automatic backups (``before-launch``,
+``after-exit`` and ``before-restore``) are removed oldest first. Manual backups are removed
 only when the manual backups alone exceed ``keep``, and then oldest first. The
 backup that was just written is never pruned, so a game can briefly hold one
 more than ``keep`` backups when manual ones fill the quota.
+
+Writing a backup holds a lock on the game's backup folder (see
+:func:`backup_lock`), so the launcher and a session worker that backs up after
+the game exits never compare against and write the same game's backups at the
+same time.
 """
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import re
 import shutil
+import socket
 import stat
 import tempfile
 import time
 import unicodedata
 import zipfile
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -45,17 +72,35 @@ from . import __version__
 DEFAULT_KEEP = 10
 MAX_KEEP = 999
 DEFAULT_SIZE_LIMIT = 2 * 1024**3
-REASONS = ("before-launch", "manual", "before-restore")
+AFTER_EXIT_REASON = "after-exit"
+REASONS = ("before-launch", AFTER_EXIT_REASON, "manual", "before-restore")
 MANUAL_REASON = "manual"
+# How long to wait for another backup of the same game to finish.
+LOCK_TIMEOUT = 60.0
 MANIFEST_NAME = "manifest.json"
 FORMAT_VERSION = 1
+STALE_TEMP_SECONDS = 60 * 60
 
 _CHUNK = 1024 * 1024
 _NAME_PATTERN = re.compile(
     r"^(?P<stamp>\d{8}T\d{6}\.\d{6}Z)-(?P<reason>[a-z]+(?:-[a-z]+)*)"
-    r"(?:-(?P<serial>\d+))?\.zip$"
+    r"(?:-(?P<serial>\d+))?(?:@(?P<machine>[a-z0-9]+(?:-[a-z0-9]+)*))?\.zip$"
 )
+# Files sync tools create next to the real ones: hidden or "~" temporaries
+# (Syncthing ".syncthing.*.tmp" and "~syncthing~*.tmp", Nextcloud ".*.~*"),
+# conflict copies (Syncthing "*.sync-conflict-*", Nextcloud and Dropbox
+# "* (conflicted copy *)"), and partial downloads.
+_SYNC_ARTIFACT_PATTERN = re.compile(
+    r"^[.~]|\.sync-conflict-|conflicted copy|\(conflict"
+    r"|\.(?:tmp|part|partial|crdownload|!sync)$",
+    re.IGNORECASE,
+)
+LOCATION_MARKER = ".proton-launcher-save-backups"
+MACHINE_ENVIRONMENT = "PROTON_LAUNCHER_MACHINE_NAME"
+_MACHINE_ID_FILES = ("/etc/machine-id", "/var/lib/dbus/machine-id")
 _STAMP_FORMAT = "%Y%m%dT%H%M%S.%fZ"
+# Temporary archives written by _create_backup (tempfile adds the random part).
+_TEMP_PATTERN = re.compile(r"^\.backup-[a-z0-9_]+\.tmp$")
 _FOLDER_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 _VARIABLE_PATTERN = re.compile(
     r"^%(?P<name>[A-Za-z_]+)%(?P<low>Low)?(?=$|[\\/])", re.IGNORECASE
@@ -151,6 +196,10 @@ class BackupInfo:
     entries: tuple[str, ...] = ()
     content_hash: str = ""
     stat_hash: str = ""
+    # The computer that made the backup ("" for names without one) and
+    # whether that is this computer.
+    machine: str = ""
+    local: bool = True
 
     @property
     def name(self) -> str:
@@ -159,6 +208,175 @@ class BackupInfo:
     @property
     def is_manual(self) -> bool:
         return self.reason == MANUAL_REASON
+
+
+class BackupLocationUnavailable(OSError):
+    """The chosen backup folder is missing, unmounted, or not writable."""
+
+
+@dataclass(frozen=True, slots=True)
+class BackupLocation:
+    """Where a game's backups live.
+
+    ``custom`` is False for the default folder under ``$XDG_DATA_HOME``, which
+    keeps the original layout and is created on demand. A custom folder may be
+    shared between computers, so it uses portable game folder names and
+    per-computer archive names, and it is never created.
+    """
+
+    root: Path
+    custom: bool = False
+
+    @classmethod
+    def default(cls) -> BackupLocation:
+        return cls(backup_root())
+
+    @classmethod
+    def from_text(cls, value: Any) -> BackupLocation:
+        """Interpret a configured folder; empty or the default means default."""
+        text = value.strip() if isinstance(value, str) else ""
+        if not text:
+            return cls.default()
+        path = Path(text).expanduser()
+        default = backup_root()
+        if path.is_absolute() and path.resolve(strict=False) == default.resolve(
+            strict=False
+        ):
+            return cls(default)
+        return cls(path, True)
+
+    @property
+    def machine(self) -> str:
+        """The tag this computer adds to archive names here ("" by default)."""
+        return machine_tag() if self.custom else ""
+
+    def game_directory(self, game_key: str) -> Path:
+        if self.custom:
+            return self.root / portable_backup_key(game_key)
+        return self.root / game_backup_key(game_key)
+
+    def problem(self) -> str:
+        """Why backups cannot be written here right now, or ""."""
+        if not self.custom:
+            return ""
+        root = self.root
+        if not root.is_absolute():
+            return f"The save backup folder {root} is not a full path."
+        try:
+            if not root.is_dir():
+                return (
+                    f"The save backup folder {root} is not available. Connect its "
+                    "drive or choose another folder in Settings."
+                )
+            if not (root / LOCATION_MARKER).exists():
+                with os.scandir(root) as entries:
+                    if next(entries, None) is None:
+                        return (
+                            f"The save backup folder {root} is empty, so its drive "
+                            "may not be mounted. Choose it again in Settings to "
+                            "use it."
+                        )
+            if not os.access(root, os.W_OK | os.X_OK):
+                return f"The save backup folder {root} is not writable."
+        except OSError as error:
+            return f"The save backup folder {root} is not available: {error}"
+        return ""
+
+    def check_available(self) -> None:
+        problem = self.problem()
+        if problem:
+            raise BackupLocationUnavailable(problem)
+
+    def prepare_game_directory(self, game_key: str) -> Path:
+        """Return the game's folder, creating only that folder itself.
+
+        The default location creates its parents as well. A custom location
+        must already exist (see :meth:`problem`), so nothing is ever created
+        on the empty mount point of an unmounted drive.
+        """
+        directory = self.game_directory(game_key)
+        if not self.custom:
+            directory.mkdir(parents=True, exist_ok=True)
+            return directory
+        self.check_available()
+        mark_location(self.root)
+        directory.mkdir(exist_ok=True)
+        return directory
+
+
+def _location(location: BackupLocation | None) -> BackupLocation:
+    return location if location is not None else BackupLocation.default()
+
+
+def mark_location(root: Path) -> bool:
+    """Mark ``root`` as a chosen backup folder; return whether it is marked.
+
+    An unmarked, empty folder looks like an unmounted drive's mount point and
+    is refused, so a newly chosen empty folder needs the marker.
+    """
+    marker = Path(root) / LOCATION_MARKER
+    try:
+        if marker.exists():
+            return True
+        if not Path(root).is_dir():
+            return False
+        marker.write_text(
+            "This folder holds Proton Launcher save backups.\n", encoding="utf-8"
+        )
+    except OSError:
+        return False
+    return True
+
+
+def location_for(settings: Any, global_location: str = "") -> BackupLocation:
+    """Return the location a game's backups use: its override or the global one."""
+    override = settings.get("location", "") if isinstance(settings, dict) else ""
+    if isinstance(override, str) and override.strip():
+        return BackupLocation.from_text(override)
+    return BackupLocation.from_text(global_location)
+
+
+def with_backup_location(settings: Any, global_location: str = "") -> dict[str, Any]:
+    """Return normalized settings whose ``location`` is the effective folder."""
+    result = normalize_backup_settings(settings)
+    if not result.get("location") and global_location.strip():
+        result["location"] = global_location.strip()
+    return result
+
+
+def _sanitize_machine(value: str) -> str:
+    text = unicodedata.normalize("NFKD", value or "")
+    text = text.encode("ascii", "ignore").decode("ascii").lower()
+    return re.sub(r"[^a-z0-9]+", "-", text).strip("-")[:40].strip("-")
+
+
+def machine_tag() -> str:
+    """Return the name this computer gives its backups in a shared folder.
+
+    It is the host name plus a short hash of the systemd machine ID, so two
+    computers with the same host name (every Steam Deck is "steamdeck") still
+    differ. ``$PROTON_LAUNCHER_MACHINE_NAME`` replaces it.
+    """
+    override = _sanitize_machine(os.environ.get(MACHINE_ENVIRONMENT, ""))
+    if override:
+        return override
+    host = _sanitize_machine(socket.gethostname())[:24].strip("-") or "computer"
+    for candidate in _MACHINE_ID_FILES:
+        try:
+            identifier = Path(candidate).read_text(encoding="ascii").strip()
+        except OSError, UnicodeDecodeError:
+            continue
+        if identifier:
+            digest = hashlib.sha256(
+                f"proton-launcher\0{identifier}".encode()
+            ).hexdigest()
+            return f"{host}-{digest[:6]}"
+    return host
+
+
+def is_sync_artifact(name: str) -> bool:
+    """Return whether a file name is a sync tool's temporary or conflict file."""
+    return bool(_SYNC_ARTIFACT_PATTERN.search(name))
 
 
 @dataclass(slots=True)
@@ -207,13 +425,19 @@ def normalize_backup_settings(value: Any) -> dict[str, Any]:
         result["backup_before_launch"] = flag
     elif isinstance(flag, int):
         result["backup_before_launch"] = flag != 0
+    # Optional: present only when enabled, so older settings stay unchanged.
+    if value.get("backup_after_exit") is True:
+        result["backup_after_exit"] = True
     keep = value.get("keep")
     if not isinstance(keep, bool):
         try:
             number = int(keep)
-        except (TypeError, ValueError, OverflowError):
+        except TypeError, ValueError, OverflowError:
             number = DEFAULT_KEEP
         result["keep"] = min(MAX_KEEP, max(1, number))
+    location = value.get("location")
+    if isinstance(location, str) and location.strip():
+        result["location"] = location.strip()
     return result
 
 
@@ -327,12 +551,15 @@ def portable_save_path(path: Path, prefix: Path) -> str:
     return "C:\\" + "\\".join(parts)
 
 
-def check_save_path(path: Path, prefix: Path) -> None:
+def check_save_path(
+    path: Path, prefix: Path, location: BackupLocation | None = None
+) -> None:
     """Refuse paths that would back up far more than a game's saves.
 
     Rejects ``/``, the user's home, the prefix, ``pfx``, ``drive_c``,
     ``drive_c/users``, the ``steamuser`` profile, any directory containing one of
-    those, and anything overlapping the backup storage itself.
+    those, and anything overlapping the backup storage itself (the default
+    folder and ``location``).
     """
     real = Path(path).expanduser().resolve(strict=False)
     prefix_real = Path(prefix).expanduser().resolve(strict=False)
@@ -352,11 +579,14 @@ def check_save_path(path: Path, prefix: Path) -> None:
                 f"Refusing to back up {real}: it contains {description}. "
                 "Choose the game's save folder instead."
             )
-    storage = backup_root().resolve(strict=False)
-    if real.is_relative_to(storage) or storage.is_relative_to(real):
-        raise ValueError(
-            f"Refusing to back up {real}: it overlaps the save backup storage."
-        )
+    roots = {backup_root().resolve(strict=False)}
+    if location is not None and location.root.is_absolute():
+        roots.add(location.root.resolve(strict=False))
+    for storage in roots:
+        if real.is_relative_to(storage) or storage.is_relative_to(real):
+            raise ValueError(
+                f"Refusing to back up {real}: it overlaps the save backup storage."
+            )
 
 
 # Suggestions ---------------------------------------------------------------
@@ -511,8 +741,58 @@ def game_backup_key(game_key: str) -> str:
     return f"{slug}-{digest}" if slug else digest
 
 
-def backup_directory(game_key: str) -> Path:
-    return backup_root() / game_backup_key(game_key)
+def portable_backup_key(game_key: str) -> str:
+    """Return a game folder name that is the same on every computer.
+
+    Game keys contain the Steam root's path, which differs between computers,
+    so a shared folder uses only the source and app ID ("steam-1245620").
+    """
+    parts = game_key.split(":")
+    if len(parts) > 1 and parts[-1].isdigit():
+        slug = re.sub(r"[^A-Za-z0-9]+", "-", parts[0]).strip("-").lower()[:20]
+        if slug:
+            return f"{slug}-{parts[-1]}"
+    return game_backup_key(game_key)
+
+
+@contextlib.contextmanager
+def backup_lock(directory: Path, timeout: float = LOCK_TIMEOUT) -> Iterator[None]:
+    """Hold an exclusive ``flock`` on a game's backup folder.
+
+    Locking the folder itself leaves no lock file behind, which matters in a
+    synced folder. Every caller opens the folder itself, so the lock also
+    serializes threads of one process. Raises ``OSError`` when another backup
+    holds it for longer than ``timeout`` seconds. File systems without
+    ``flock`` support (some network and FUSE mounts) proceed unlocked.
+    """
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        deadline = time.monotonic() + max(0.0, timeout)
+        locked = True
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise OSError(
+                        "Another save backup of this game is still running."
+                    ) from None
+                time.sleep(0.1)
+            except OSError:
+                locked = False
+                break
+        try:
+            yield
+        finally:
+            if locked:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
+
+
+def backup_directory(game_key: str, location: BackupLocation | None = None) -> Path:
+    return _location(location).game_directory(game_key)
 
 
 def format_size(value: int) -> str:
@@ -531,7 +811,10 @@ def _folder_name(entry: str) -> str:
 
 
 def _collect_sources(
-    paths: Iterable[str], prefix: Path, size_limit: int
+    paths: Iterable[str],
+    prefix: Path,
+    size_limit: int,
+    location: BackupLocation | None = None,
 ) -> list[_Source]:
     sources: list[_Source] = []
     total = 0
@@ -549,7 +832,7 @@ def _collect_sources(
 
     for entry in paths:
         real = resolve_save_path(entry, prefix).resolve(strict=False)
-        check_save_path(real, prefix)
+        check_save_path(real, prefix, location)
         if not real.exists():
             continue
         if any(source.path == real for source in sources):
@@ -662,13 +945,21 @@ def _write_sources(
     return content.hexdigest(), file_count, total_bytes, entries
 
 
-def _backup_path(directory: Path, created: datetime, reason: str) -> Path:
+def _backup_name(stamp: str, reason: str, serial: int, machine: str) -> str:
+    suffix = f"-{serial}" if serial > 1 else ""
+    tag = f"@{machine}" if machine else ""
+    return f"{stamp}-{reason}{suffix}{tag}.zip"
+
+
+def _backup_path(
+    directory: Path, created: datetime, reason: str, machine: str = ""
+) -> Path:
     stamp = created.strftime(_STAMP_FORMAT)
-    candidate = directory / f"{stamp}-{reason}.zip"
-    serial = 2
+    serial = 1
+    candidate = directory / _backup_name(stamp, reason, serial, machine)
     while candidate.exists():
-        candidate = directory / f"{stamp}-{reason}-{serial}.zip"
         serial += 1
+        candidate = directory / _backup_name(stamp, reason, serial, machine)
     return candidate
 
 
@@ -682,23 +973,33 @@ def _read_manifest(archive: zipfile.ZipFile) -> dict[str, Any]:
     return manifest
 
 
-def _read_info(path: Path) -> BackupInfo | None:
+def _read_info(path: Path, location: BackupLocation | None = None) -> BackupInfo | None:
+    """Describe one archive, or return None when it is not a usable backup.
+
+    This computer's damaged archives are still listed so they can be deleted.
+    Other computers' unreadable archives are skipped: a sync tool may still
+    be writing them.
+    """
+    if is_sync_artifact(path.name):
+        return None
     match = _NAME_PATTERN.match(path.name)
     if not match:
         return None
+    location = _location(location)
+    machine = match["machine"] or ""
+    local = not location.custom or machine in ("", location.machine)
     try:
-        created = datetime.strptime(match["stamp"], _STAMP_FORMAT).replace(
-            tzinfo=timezone.utc
-        )
+        created = datetime.strptime(match["stamp"], _STAMP_FORMAT).replace(tzinfo=UTC)
         archive_bytes = path.stat().st_size
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return None
     manifest: dict[str, Any] = {}
     try:
         with zipfile.ZipFile(path) as archive:
             manifest = _read_manifest(archive)
-    except (OSError, ValueError, zipfile.BadZipFile):
-        pass
+    except OSError, ValueError, zipfile.BadZipFile:
+        if not local:
+            return None
 
     def number(key: str) -> int:
         value = manifest.get(key, 0)
@@ -719,29 +1020,42 @@ def _read_info(path: Path) -> BackupInfo | None:
         entries,
         str(manifest.get("content_hash", "")),
         str(manifest.get("stat_hash", "")),
+        machine,
+        local,
     )
 
 
-def list_backups(game_key: str) -> list[BackupInfo]:
-    """Return the game's backups, newest first."""
-    directory = backup_directory(game_key)
+def list_backups(
+    game_key: str, *, location: BackupLocation | None = None
+) -> list[BackupInfo]:
+    """Return the game's backups from every computer, newest first."""
+    directory = backup_directory(game_key, location)
     try:
-        paths = list(directory.glob("*.zip"))
+        paths = [path for path in directory.glob("*.zip") if path.is_file()]
     except OSError:
         return []
-    backups = [info for path in paths if (info := _read_info(path)) is not None]
+    backups = [
+        info for path in paths if (info := _read_info(path, location)) is not None
+    ]
     backups.sort(key=lambda info: (info.created, info.name), reverse=True)
     return backups
 
 
-def prune_backups(game_key: str, keep: int, protect: Iterable[Path] = ()) -> list[Path]:
-    """Delete old backups beyond ``keep`` and return the deleted paths.
+def prune_backups(
+    game_key: str,
+    keep: int,
+    protect: Iterable[Path] = (),
+    *,
+    location: BackupLocation | None = None,
+) -> list[Path]:
+    """Delete this computer's old backups beyond ``keep``; return their paths.
 
     Automatic backups go first. Manual backups are deleted only while the manual
-    backups alone exceed ``keep``. Paths in ``protect`` are never deleted.
+    backups alone exceed ``keep``. Paths in ``protect`` and backups made on
+    other computers are never deleted.
     """
     keep = max(1, keep)
-    backups = list_backups(game_key)
+    backups = [info for info in list_backups(game_key, location=location) if info.local]
     excess = len(backups) - keep
     if excess <= 0:
         return []
@@ -775,6 +1089,34 @@ def has_save_data(settings: dict[str, Any], prefix: Path) -> bool:
     return False
 
 
+def sweep_stale_temp_files(
+    directory: Path, max_age: float = STALE_TEMP_SECONDS, now: float | None = None
+) -> list[Path]:
+    """Delete ``.backup-*.tmp`` files an interrupted backup left behind.
+
+    Only regular files (never links) untouched for ``max_age`` seconds are
+    removed. Returns the removed paths.
+    """
+    now = time.time() if now is None else now
+    removed: list[Path] = []
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return removed
+    for entry in entries:
+        if not _TEMP_PATTERN.match(entry.name):
+            continue
+        try:
+            info = entry.stat(follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or now - info.st_mtime < max_age:
+                continue
+            os.unlink(entry.path)
+        except OSError:
+            continue
+        removed.append(Path(entry.path))
+    return removed
+
+
 def _create_backup(
     game_key: str,
     paths: list[str],
@@ -783,20 +1125,41 @@ def _create_backup(
     keep: int,
     size_limit: int,
     protect: Iterable[Path] = (),
+    location: BackupLocation | None = None,
 ) -> BackupInfo | None:
     if reason not in REASONS:
         raise ValueError(f"Unknown backup reason: {reason}")
-    sources = _collect_sources(paths, prefix, size_limit)
+    location = _location(location)
+    sources = _collect_sources(paths, prefix, size_limit, location)
     if not any(source.files for source in sources):
         return None
-    directory = backup_directory(game_key)
-    directory.mkdir(parents=True, exist_ok=True)
-    existing = list_backups(game_key)
+    directory = location.prepare_game_directory(game_key)
+    with backup_lock(directory):
+        return _create_backup_locked(
+            game_key, directory, sources, reason, keep, protect, location
+        )
+
+
+def _create_backup_locked(
+    game_key: str,
+    directory: Path,
+    sources: list[_Source],
+    reason: str,
+    keep: int,
+    protect: Iterable[Path],
+    location: BackupLocation,
+) -> BackupInfo | None:
+    sweep_stale_temp_files(directory)
+    # Only this computer's backups: another computer's saves may match ours
+    # today and be pruned there tomorrow.
+    existing = [
+        info for info in list_backups(game_key, location=location) if info.local
+    ]
     latest = existing[0] if existing else None
     stat_hash = _stat_hash(sources)
     if latest is not None and latest.stat_hash == stat_hash:
         return None
-    created = datetime.now(timezone.utc)
+    created = datetime.now(UTC)
     descriptor, temp_name = tempfile.mkstemp(
         prefix=".backup-", suffix=".tmp", dir=directory
     )
@@ -829,14 +1192,22 @@ def _create_backup(
         ):
             temp_path.unlink(missing_ok=True)
             return None
-        target = _backup_path(directory, created, reason)
+        target = _backup_path(directory, created, reason, location.machine)
         os.replace(temp_path, target)
     except BaseException:
         temp_path.unlink(missing_ok=True)
         raise
-    info = _read_info(target)
-    prune_backups(game_key, keep, (target, *protect))
+    info = _read_info(target, location)
+    prune_backups(game_key, keep, (target, *protect), location=location)
     return info
+
+
+def _settings_location(
+    settings: dict[str, Any], location: BackupLocation | None
+) -> BackupLocation:
+    if location is not None:
+        return location
+    return BackupLocation.from_text(settings.get("location", ""))
 
 
 def create_backup(
@@ -846,17 +1217,30 @@ def create_backup(
     reason: str,
     *,
     size_limit: int = DEFAULT_SIZE_LIMIT,
+    location: BackupLocation | None = None,
+    protect: Iterable[Path] = (),
 ) -> BackupInfo | None:
     """Back up the configured save paths.
 
-    Returns ``None`` without writing anything when no configured path holds
-    files or when the saves match the latest backup. Raises ``ValueError`` for
-    bad, dangerous, overlapping, or oversized paths and ``OSError`` for I/O
+    The backup goes to ``location``, else to the settings' ``location``
+    folder, else to the default folder. Pruning never deletes the backups in
+    ``protect``. Returns ``None`` without writing
+    anything when no configured path holds files or when the saves match this
+    computer's latest backup. Raises ``ValueError`` for bad, dangerous,
+    overlapping, or oversized paths, :class:`BackupLocationUnavailable` when
+    the chosen folder is missing or unmounted, and ``OSError`` for other I/O
     failures.
     """
     settings = normalize_backup_settings(settings)
     return _create_backup(
-        game_key, settings["paths"], prefix, reason, settings["keep"], size_limit
+        game_key,
+        settings["paths"],
+        prefix,
+        reason,
+        settings["keep"],
+        size_limit,
+        protect,
+        location=_settings_location(settings, location),
     )
 
 
@@ -866,21 +1250,62 @@ def backup_before_launch(
     prefix: Path,
     *,
     size_limit: int = DEFAULT_SIZE_LIMIT,
+    location: BackupLocation | None = None,
 ) -> BackupInfo | None:
-    """Run the before-launch backup if the settings enable it."""
+    """Run the before-launch backup if the settings enable it.
+
+    Callers should treat :class:`BackupLocationUnavailable` as "warn and
+    launch anyway": the backup folder is gone, not the saves.
+    """
     settings = normalize_backup_settings(settings)
     if not settings["backup_before_launch"] or not settings["paths"]:
         return None
     return create_backup(
-        game_key, settings, prefix, "before-launch", size_limit=size_limit
+        game_key,
+        settings,
+        prefix,
+        "before-launch",
+        size_limit=size_limit,
+        location=location,
     )
 
 
-def _owned_backup(game_key: str, backup: BackupInfo | Path) -> Path:
+def backup_after_exit(
+    game_key: str,
+    settings: dict[str, Any],
+    prefix: Path,
+    *,
+    size_limit: int = DEFAULT_SIZE_LIMIT,
+    location: BackupLocation | None = None,
+) -> BackupInfo | None:
+    """Run the after-exit backup if the settings enable it.
+
+    ``prefix`` is the prefix the finished session ran in. Like every backup,
+    it is skipped (``None``) when the saves match this computer's latest
+    backup, and :class:`BackupLocationUnavailable` means the folder is gone.
+    """
+    settings = normalize_backup_settings(settings)
+    if not settings.get("backup_after_exit") or not settings["paths"]:
+        return None
+    return create_backup(
+        game_key,
+        settings,
+        prefix,
+        AFTER_EXIT_REASON,
+        size_limit=size_limit,
+        location=location,
+    )
+
+
+def _owned_backup(
+    game_key: str, backup: BackupInfo | Path, location: BackupLocation | None = None
+) -> Path:
     path = backup.path if isinstance(backup, BackupInfo) else Path(backup)
-    directory = backup_directory(game_key).resolve(strict=False)
-    if path.resolve(strict=False).parent != directory or not _NAME_PATTERN.match(
-        path.name
+    directory = backup_directory(game_key, location).resolve(strict=False)
+    if (
+        path.resolve(strict=False).parent != directory
+        or is_sync_artifact(path.name)
+        or not _NAME_PATTERN.match(path.name)
     ):
         raise ValueError(f"{path.name} is not a save backup of this game.")
     if not path.is_file():
@@ -888,8 +1313,193 @@ def _owned_backup(game_key: str, backup: BackupInfo | Path) -> Path:
     return path
 
 
-def delete_backup(game_key: str, backup: BackupInfo | Path) -> None:
-    _owned_backup(game_key, backup).unlink()
+def delete_backup(
+    game_key: str,
+    backup: BackupInfo | Path,
+    *,
+    location: BackupLocation | None = None,
+) -> None:
+    """Delete one backup, which may have been made on another computer."""
+    _owned_backup(game_key, backup, location).unlink()
+
+
+# Moving between locations --------------------------------------------------
+
+
+class BackupMoveError(OSError):
+    """Moving backups failed; every source is still in place."""
+
+
+@dataclass(slots=True)
+class MoveReport:
+    moved: list[Path] = field(default_factory=list)
+    # Sources whose copy was already at the destination.
+    already_present: int = 0
+    # Sources that were copied and verified but could not be deleted, or
+    # whose copy was gone (pruned meanwhile) when they were to be deleted.
+    left_behind: list[Path] = field(default_factory=list)
+
+
+def same_location(first: BackupLocation, second: BackupLocation) -> bool:
+    return first.custom == second.custom and first.root.resolve(
+        strict=False
+    ) == second.root.resolve(strict=False)
+
+
+def movable_backups(
+    game_keys: Iterable[str], source: BackupLocation
+) -> list[tuple[str, BackupInfo]]:
+    """Return this computer's backups at ``source`` for the given games.
+
+    Other computers' backups in a shared folder stay where they are, so
+    changing this computer's folder never takes them away from the others.
+    """
+    found: list[tuple[str, BackupInfo]] = []
+    for key in dict.fromkeys(game_keys):
+        found.extend(
+            (key, info) for info in list_backups(key, location=source) if info.local
+        )
+    return found
+
+
+def _file_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(_CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _move_name(info: BackupInfo, destination: BackupLocation, attempt: int) -> str:
+    """Name for a moved archive; later attempts raise its serial number."""
+    match = _NAME_PATTERN.match(info.name)
+    if match is None:  # pragma: no cover - listed backups always match
+        raise ValueError(f"{info.name} is not a save backup.")
+    machine = info.machine or destination.machine
+    if attempt == 1 and machine == info.machine:
+        return info.name
+    serial = int(match["serial"] or 1) + attempt - 1
+    return _backup_name(match["stamp"], match["reason"], serial, machine)
+
+
+def _copy_verified(source: Path, directory: Path) -> tuple[Path, str]:
+    """Copy ``source`` to a temporary file in ``directory`` and verify it."""
+    descriptor, name = tempfile.mkstemp(prefix=".backup-", suffix=".tmp", dir=directory)
+    temp = Path(name)
+    try:
+        expected = hashlib.sha256()
+        with os.fdopen(descriptor, "wb") as output, source.open("rb") as handle:
+            while chunk := handle.read(_CHUNK):
+                expected.update(chunk)
+                output.write(chunk)
+            output.flush()
+            os.fsync(output.fileno())
+        digest = expected.hexdigest()
+        if temp.stat().st_size != source.stat().st_size or _file_digest(temp) != digest:
+            raise OSError(f"The copy of {source.name} does not match the original.")
+        info = source.stat()
+        try:
+            os.utime(temp, ns=(info.st_atime_ns, info.st_mtime_ns))
+        except OSError:
+            pass
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+    return temp, digest
+
+
+def move_backups(
+    game_keys: Iterable[str],
+    source: BackupLocation,
+    destination: BackupLocation,
+    *,
+    progress: Callable[[int, int], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
+) -> MoveReport:
+    """Move this computer's backups of ``game_keys`` from one location to another.
+
+    Every archive is copied and verified (size and SHA-256) first. Only when
+    all copies are in place are the originals deleted, each only after its
+    copy is found still in place under the destination's backup lock (a
+    backup written there meanwhile may have pruned it). On any failure or
+    cancellation the copies made so far are removed and
+    :class:`BackupMoveError` is raised, leaving the originals untouched.
+    Moving into a shared folder adds this computer's tag to the names; an
+    identical archive already at the destination is not copied twice.
+    """
+    report = MoveReport()
+    if same_location(source, destination):
+        return report
+    items = movable_backups(game_keys, source)
+    if not items:
+        return report
+    created: list[Path] = []
+    # (destination folder, copy, original) for every archive in place.
+    done_sources: list[tuple[Path, Path, Path]] = []
+    try:
+        destination.check_available()
+        for index, (key, info) in enumerate(items):
+            if cancelled is not None and cancelled():
+                raise BackupMoveError("Moving the backups was cancelled.")
+            if progress is not None:
+                progress(index, len(items))
+            directory = destination.prepare_game_directory(key)
+            temp, digest = _copy_verified(info.path, directory)
+            try:
+                attempt = 1
+                while True:
+                    target = directory / _move_name(info, destination, attempt)
+                    if not target.exists():
+                        os.replace(temp, target)
+                        created.append(target)
+                        report.moved.append(target)
+                        break
+                    if _file_digest(target) == digest:
+                        report.already_present += 1
+                        break
+                    attempt += 1
+            finally:
+                temp.unlink(missing_ok=True)
+            done_sources.append((directory, target, info.path))
+    except BaseException as error:
+        for path in created:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        for key in dict.fromkeys(key for key, _ in items):
+            try:
+                backup_directory(key, destination).rmdir()
+            except OSError:
+                pass
+        if isinstance(error, BackupMoveError):
+            raise
+        if isinstance(error, OSError | ValueError):
+            raise BackupMoveError(
+                f"Could not move the save backups: {error}. Nothing was moved."
+            ) from error
+        raise
+    if progress is not None:
+        progress(len(items), len(items))
+    for directory, target, path in done_sources:
+        try:
+            with backup_lock(directory):
+                if target.is_file():
+                    path.unlink(missing_ok=True)
+                    continue
+        except OSError:
+            report.left_behind.append(path)
+            continue
+        # Pruned by a backup written there meanwhile: keep the original.
+        if target in report.moved:
+            report.moved.remove(target)
+        report.left_behind.append(path)
+    for key in dict.fromkeys(key for key, _ in items):
+        try:
+            backup_directory(key, source).rmdir()
+        except OSError:
+            pass
+    return report
 
 
 # Restore -------------------------------------------------------------------
@@ -915,7 +1525,10 @@ def _member_path(info: zipfile.ZipInfo) -> PurePosixPath:
 
 
 def _restore_plan(
-    archive: zipfile.ZipFile, prefix: Path, size_limit: int
+    archive: zipfile.ZipFile,
+    prefix: Path,
+    size_limit: int,
+    location: BackupLocation | None = None,
 ) -> list[_RestoreItem]:
     manifest = _read_manifest(archive)
     entries: dict[str, tuple[str, str]] = {}
@@ -966,7 +1579,7 @@ def _restore_plan(
         if kind == "file" and len(members[folder]) != 1:
             raise ValueError(f"The backup of {entry} is incomplete.")
         target = resolve_save_path(entry, prefix).resolve(strict=False)
-        check_save_path(target, prefix)
+        check_save_path(target, prefix, location)
         plan.append(_RestoreItem(entry, folder, kind, target, tuple(members[folder])))
     for index, item in enumerate(plan):
         for other in plan[index + 1 :]:
@@ -989,7 +1602,7 @@ def _extract(archive: zipfile.ZipFile, info: zipfile.ZipInfo, destination: Path)
     try:
         mtime = time.mktime((*info.date_time, 0, 0, -1))
         os.utime(destination, (mtime, mtime))
-    except (OverflowError, ValueError, OSError):
+    except OverflowError, ValueError, OSError:
         pass
 
 
@@ -1047,6 +1660,53 @@ def _apply_restore(archive: zipfile.ZipFile, plan: list[_RestoreItem]) -> None:
                 shutil.rmtree(staging, ignore_errors=True)
 
 
+def _open_backup(path: Path) -> zipfile.ZipFile:
+    try:
+        return zipfile.ZipFile(path)
+    except zipfile.BadZipFile as error:
+        raise ValueError(f"The backup {path.name} is damaged: {error}") from error
+
+
+def _outside_items(
+    plan: list[_RestoreItem], settings: dict[str, Any], prefix: Path
+) -> list[_RestoreItem]:
+    """Plan items whose target is not within a configured save path."""
+    configured: list[Path] = []
+    for entry in settings["paths"]:
+        try:
+            configured.append(resolve_save_path(entry, prefix).resolve(strict=False))
+        except ValueError:
+            continue
+    return [
+        item
+        for item in plan
+        if not any(item.target.is_relative_to(path) for path in configured)
+    ]
+
+
+def unconfigured_restore_targets(
+    game_key: str,
+    backup: BackupInfo | Path,
+    settings: dict[str, Any],
+    prefix: Path,
+    *,
+    size_limit: int = DEFAULT_SIZE_LIMIT,
+    location: BackupLocation | None = None,
+) -> list[Path]:
+    """Paths restoring ``backup`` would replace outside the save locations.
+
+    A backup made on another computer, or before a save location was removed,
+    can hold entries such as ``~/Documents/slot.sav`` that this computer's
+    settings do not list. :func:`restore_backup` skips them unless asked.
+    """
+    settings = normalize_backup_settings(settings)
+    location = _settings_location(settings, location)
+    path = _owned_backup(game_key, backup, location)
+    with _open_backup(path) as archive:
+        plan = _restore_plan(archive, prefix, size_limit, location)
+    return [item.target for item in _outside_items(plan, settings, prefix)]
+
+
 def restore_backup(
     game_key: str,
     backup: BackupInfo | Path,
@@ -1054,6 +1714,8 @@ def restore_backup(
     prefix: Path,
     *,
     size_limit: int = DEFAULT_SIZE_LIMIT,
+    location: BackupLocation | None = None,
+    include_unconfigured: bool = False,
 ) -> BackupInfo | None:
     """Replace the saved paths with the backup's contents.
 
@@ -1062,17 +1724,27 @@ def restore_backup(
     (``None`` when there was nothing to save or it matched the latest backup).
     Each path is extracted next to its target and swapped in. If any swap fails,
     every path already swapped is put back.
+
+    Backups made on other computers restore the same way; their entries are
+    resolved against this computer's prefix. Entries outside the save paths
+    in ``settings`` (see :func:`unconfigured_restore_targets`) are skipped
+    unless ``include_unconfigured`` is set.
     """
-    path = _owned_backup(game_key, backup)
     settings = normalize_backup_settings(settings)
-    try:
-        archive = zipfile.ZipFile(path)
-    except zipfile.BadZipFile as error:
-        raise ValueError(f"The backup {path.name} is damaged: {error}") from error
-    with archive:
-        plan = _restore_plan(archive, prefix, size_limit)
+    location = _settings_location(settings, location)
+    path = _owned_backup(game_key, backup, location)
+    with _open_backup(path) as archive:
+        plan = _restore_plan(archive, prefix, size_limit, location)
         if not plan:
             raise ValueError(f"The backup {path.name} contains no saves.")
+        if not include_unconfigured:
+            outside = {id(item) for item in _outside_items(plan, settings, prefix)}
+            plan = [item for item in plan if id(item) not in outside]
+            if not plan:
+                raise ValueError(
+                    f"The backup {path.name} contains no saves in this game's "
+                    "save locations on this computer."
+                )
         snapshot = _create_backup(
             game_key,
             [item.entry for item in plan],
@@ -1081,6 +1753,7 @@ def restore_backup(
             settings["keep"],
             size_limit,
             protect=(path,),
+            location=location,
         )
         try:
             _apply_restore(archive, plan)

@@ -18,7 +18,10 @@ from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from proton_launcher import save_backups  # noqa: E402
 from proton_launcher.models import GameEntry, GameSource  # noqa: E402
-from proton_launcher.save_backup_dialog import SaveBackupDialog  # noqa: E402
+from proton_launcher.save_backup_dialog import (  # noqa: E402
+    SaveBackupDialog,
+    confirm_outside_restore,
+)
 from proton_launcher.save_backups import (  # noqa: E402
     DEFAULT_KEEP,
     backup_before_launch,
@@ -339,6 +342,29 @@ class BackupTests(PrefixTestCase):
             [created[2].path, created[1].path],
         )
 
+    def test_stale_temp_files_are_swept_before_a_backup(self):
+        directory = backup_directory(GAME_KEY)
+        directory.mkdir(parents=True)
+        old = time.time() - 2 * save_backups.STALE_TEMP_SECONDS
+        stale = write(directory / ".backup-abc123_x.tmp", "partial")
+        fresh = write(directory / ".backup-def456.tmp", "in progress")
+        other = write(directory / "notes.tmp", "keep")
+        outside = write(self.root / "outside.tmp", "keep")
+        link = directory / ".backup-link.tmp"
+        link.symlink_to(outside)
+        for path in (stale, other, outside):
+            os.utime(path, (old, old))
+        os.utime(link, (old, old), follow_symlinks=False)
+
+        self.assertIsNotNone(
+            create_backup(GAME_KEY, self.settings, self.prefix, "manual")
+        )
+
+        self.assertFalse(stale.exists())
+        for path in (fresh, other, outside):
+            self.assertTrue(path.exists(), path)
+        self.assertTrue(link.is_symlink())
+
     def test_size_limit(self):
         write(self.saves / "big.bin", "x" * 100)
         with self.assertRaisesRegex(ValueError, "size limit"):
@@ -544,6 +570,147 @@ class SaveBackupDialogTests(PrefixTestCase):
                 "keep": 7,
             },
         )
+
+    def make_dialog(self, keep: int, **kwargs) -> SaveBackupDialog:
+        self.saves = self.user / "AppData" / "Roaming" / "Foo"
+        write(self.saves / "slot.sav", "data")
+        game = GameEntry(
+            GameSource.STEAM,
+            4242,
+            "Foo",
+            self.root / "steam",
+            self.root / "library",
+        )
+        settings = {"paths": ["%APPDATA%\\Foo"], "keep": keep}
+        dialog = SaveBackupDialog(game, self.prefix, settings, **kwargs)
+        self.addCleanup(dialog.deleteLater)
+        return dialog
+
+    def run_task(self, dialog: SaveBackupDialog) -> None:
+        self.assertTrue(dialog.is_busy())
+        self.assertTrue(dialog._task.wait(10000))
+        deadline = time.monotonic() + 10
+        while dialog.is_busy() and time.monotonic() < deadline:
+            QApplication.processEvents()
+        self.assertFalse(dialog.is_busy())
+
+    def test_unsaved_keep_does_not_prune(self):
+        dialog = self.make_dialog(keep=10)
+        key = dialog.game.key
+        settings = {"paths": ["%APPDATA%\\Foo"], "keep": 10}
+        for index in range(3):
+            # Different sizes, so coarse mtimes cannot hide a change.
+            write(self.saves / "slot.sav", "data" + "!" * index)
+            create_backup(key, settings, self.prefix, "manual")
+        self.assertEqual(len(list_backups(key)), 3)
+
+        dialog.keep.setValue(1)
+        write(self.saves / "slot.sav", "the newest saves")
+        with patch.object(QMessageBox, "warning") as warning:
+            dialog._back_up_now()
+            self.run_task(dialog)
+        warning.assert_not_called()
+        self.assertEqual(len(list_backups(key)), 4)
+
+        write(self.saves / "slot.sav", "edited after the backup")
+        oldest = list_backups(key)[-1]
+        dialog.backup_table.selectRow(dialog.backup_table.rowCount() - 1)
+        self.assertEqual(dialog._selected_backup().path, oldest.path)
+        with (
+            patch.object(QMessageBox, "question", return_value=QMessageBox.Yes),
+            patch.object(QMessageBox, "warning") as warning,
+        ):
+            dialog._restore()
+            self.run_task(dialog)
+        warning.assert_not_called()
+        # The before-restore snapshot is new; nothing was pruned at keep=1.
+        self.assertEqual(len(list_backups(key)), 5)
+        self.assertEqual(tree(self.saves), {"slot.sav": "data"})
+
+    def test_restore_asks_before_writing_outside_the_save_locations(self):
+        dialog = self.make_dialog(keep=10)
+        key = dialog.game.key
+        host = write(self.home / "Documents" / "slot.sav", "old host save")
+        settings = {"paths": ["%APPDATA%\\Foo", "~/Documents/slot.sav"]}
+        create_backup(key, settings, self.prefix, "manual")
+        write(host, "current host save")
+        write(self.saves / "slot.sav", "current")
+        dialog._refresh_backups()
+        dialog.backup_table.selectRow(0)
+        target = "proton_launcher.save_backup_dialog.confirm_outside_restore"
+
+        with patch(target, return_value=None) as ask:
+            dialog._restore()
+        self.assertEqual(ask.call_args.args[2], [host])
+        self.assertFalse(dialog.is_busy())
+
+        with (
+            patch(target, return_value=False),
+            patch.object(QMessageBox, "warning") as warning,
+        ):
+            dialog._restore()
+            self.run_task(dialog)
+        warning.assert_not_called()
+        self.assertEqual(tree(self.saves), {"slot.sav": "data"})
+        self.assertEqual(host.read_text(encoding="utf-8"), "current host save")
+
+        dialog.backup_table.selectRow(dialog.backup_table.rowCount() - 1)
+        with (
+            patch(target, return_value=True),
+            patch.object(QMessageBox, "warning") as warning,
+        ):
+            dialog._restore()
+            self.run_task(dialog)
+        warning.assert_not_called()
+        self.assertEqual(host.read_text(encoding="utf-8"), "old host save")
+
+    def test_outside_restore_confirmation_lists_the_paths(self):
+        shown = []
+
+        def capture(box):
+            shown.append(box.text())
+            return 0
+
+        with patch.object(QMessageBox, "exec", new=capture):
+            answer = confirm_outside_restore(
+                None, "the backup", [self.home / "Documents" / "slot.sav"]
+            )
+        self.assertIsNone(answer)
+        self.assertIn(str(self.home / "Documents" / "slot.sav"), shown[0])
+
+    def test_restore_refused_while_the_game_runs(self):
+        running = [False]
+        dialog = self.make_dialog(keep=10, is_game_running=lambda: running[0])
+        key = dialog.game.key
+        info = create_backup(key, {"paths": ["%APPDATA%\\Foo"]}, self.prefix, "manual")
+        write(self.saves / "slot.sav", "changed saves")
+        dialog._refresh_backups()
+        dialog.backup_table.selectRow(0)
+        self.assertEqual(dialog._selected_backup().path, info.path)
+
+        def start_game(*_args):
+            running[0] = True
+            return QMessageBox.Yes
+
+        # The game starts while the confirmation is open.
+        with (
+            patch.object(QMessageBox, "question", side_effect=start_game),
+            patch.object(QMessageBox, "warning") as warning,
+        ):
+            dialog._restore()
+        self.assertFalse(dialog.is_busy())
+        warning.assert_called_once()
+        self.assertIn("Stop Foo", dialog.status.text())
+        self.assertEqual(tree(self.saves), {"slot.sav": "changed saves"})
+
+        # Already running: refused before asking.
+        with (
+            patch.object(QMessageBox, "question") as question,
+            patch.object(QMessageBox, "warning"),
+        ):
+            dialog._restore()
+        question.assert_not_called()
+        self.assertFalse(dialog.is_busy())
 
 
 if __name__ == "__main__":

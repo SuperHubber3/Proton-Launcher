@@ -9,18 +9,21 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import http.client
 import json
 import lzma
 import os
 import posixpath
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
 import time
 import urllib.error
 import urllib.request
+import zlib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,6 +42,12 @@ CACHE_MAX_AGE_SECONDS = 15 * 60
 CHUNK_SIZE = 1024 * 1024
 CHECKSUM_LIMIT = 64 * 1024
 TEMP_PREFIX = ".proton-launcher-"
+STALE_TEMP_SECONDS = 60 * 60
+# Names of temporary entries install_release() and remove_build() create in
+# compatibilitytools.d (tempfile adds the random part).
+_TEMP_FILE_RE = re.compile(re.escape(TEMP_PREFIX) + r"[a-z0-9_]+\.part$")
+_TEMP_DIR_RE = re.compile(re.escape(TEMP_PREFIX) + r"(?:extract|remove)-[a-z0-9_]+$")
+MAX_SYMLINK_HOPS = 40
 FLATPAK_STEAM_ROOT = "~/.var/app/com.valvesoftware.Steam/data/Steam"
 SNAP_STEAM_ROOT = "~/snap/steam/common/.steam/root"
 
@@ -51,6 +60,7 @@ _EXCLUDED_ASSET_RE = re.compile(
 )
 _CHECKSUM_SUFFIXES = {".sha512sum": "sha512", ".sha256sum": "sha256"}
 _ARCH_SUFFIX_RE = re.compile(r"[-_](?:x86_64(?:_v[234])?|amd64)$", re.IGNORECASE)
+_ARCH_LEVEL_RE = re.compile(r"[-_]x86_64_(v[234])$", re.IGNORECASE)
 X86_64_V3_FLAGS: tuple[tuple[str, ...], ...] = (
     ("avx",),
     ("avx2",),
@@ -524,7 +534,7 @@ class ReleaseClient:
     def read_cache(self, source: BuildSource) -> ReleaseFeed | None:
         try:
             value = json.loads(self.cache_path(source).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return None
         if (
             not isinstance(value, dict)
@@ -732,7 +742,9 @@ def expected_hashes(
 # --------------------------------------------------------------------------
 # Safe extraction
 
-_HAS_TAR_FILTERS = hasattr(tarfile, "data_filter")
+# tarfile's own member checks run on top of the ones below; tests switch
+# them off to prove the launcher's checks hold without them.
+_TAR_FILTER = "data"
 
 
 def _zstd_module() -> Any:
@@ -754,11 +766,6 @@ def _member_path(name: str) -> str:
 
 def _inside(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip("/") + "/")
-
-
-def _sanitized_mode(mode: int, is_dir: bool) -> int:
-    mode &= 0o755
-    return mode | (0o700 if is_dir else 0o600)
 
 
 class _TarSource:
@@ -827,26 +834,76 @@ class _TarSource:
                 raise ProtonBuildError("zstd could not decompress the archive")
 
 
+def _archive_errors() -> tuple[type[BaseException], ...]:
+    """Exceptions that mean the archive or its compression is corrupt."""
+    errors: list[type[BaseException]] = [
+        tarfile.TarError,
+        EOFError,
+        lzma.LZMAError,
+        zlib.error,
+    ]
+    zstd = _zstd_module()
+    zstd_error = getattr(zstd, "ZstdError", None) if zstd is not None else None
+    if isinstance(zstd_error, type) and issubclass(zstd_error, BaseException):
+        errors.append(zstd_error)
+    return tuple(errors)
+
+
+class _ExtractState:
+    """What has been extracted so far, by archive path.
+
+    The extraction directory starts empty, so the archive is the only thing
+    that can put a symbolic link there. Recording every link lets the checks
+    work without ``realpath``, which can be fooled by long link chains
+    (CVE-2025-4517) or by links whose targets appear later in the archive.
+    """
+
+    def __init__(self, destination: Path):
+        self.destination = destination
+        self.links: dict[str, str] = {}
+        self.files: set[str] = set()
+        self.real_dirs: set[str] = set()
+
+    def lstat(self, relative: str) -> os.stat_result | None:
+        try:
+            return os.lstat(os.path.join(self.destination, relative))
+        except FileNotFoundError:
+            return None
+
+    def record(self, member: tarfile.TarInfo, relative: str) -> None:
+        if member.issym():
+            self.links[relative] = member.linkname
+            self.files.discard(relative)
+        elif member.isdir():
+            self.real_dirs.add(relative)
+        else:
+            self.files.add(relative)
+
+
 def safe_extract(
     archive: Path,
     destination: Path,
     progress: ProgressCallback | None = None,
     cancel: CancelCheck | None = None,
 ) -> Path:
-    """Extract ``archive`` into ``destination`` and return its top directory.
+    """Extract ``archive`` into the empty ``destination``; return its top directory.
 
     Every member must live under one top-level directory. Absolute paths,
-    ``..`` components, special files, and links that point outside that
-    directory are rejected before anything is written for them.
+    ``..`` components, special files, hard links to anything but an earlier
+    file, and members written through a symbolic link are rejected before
+    anything is written for them. Once every member is known, each symbolic
+    link is resolved through the archive's own links and must stay inside the
+    top directory. tarfile's ``data`` filter runs as well.
     """
     destination = destination.resolve()
     total = archive.stat().st_size
     top: str | None = None
-    extract_options: dict[str, Any] = {"filter": "data"} if _HAS_TAR_FILTERS else {}
+    state = _ExtractState(destination)
+    archive_errors = _archive_errors()
     with _TarSource(archive) as source:
         try:
             tar = tarfile.open(fileobj=source.stream, mode="r|")
-        except tarfile.TarError as error:
+        except archive_errors as error:
             raise UnsafeArchiveError(f"The archive is not readable: {error}") from error
         with tar:
             try:
@@ -872,53 +929,102 @@ def safe_extract(
                         raise UnsafeArchiveError(
                             "The archive's top-level entry is not a directory"
                         )
-                    _check_member(member, relative, top, destination)
+                    _check_member(member, relative, top, state)
                     member.name = relative
                     if member.islnk():
                         member.linkname = _member_path(member.linkname)
-                    if not _HAS_TAR_FILTERS:
-                        member.mode = _sanitized_mode(member.mode, member.isdir())
-                    tar.extract(member, destination, **extract_options)
+                    tar.extract(member, destination, filter=_TAR_FILTER)
+                    state.record(member, relative)
                     if progress:
                         progress("extract", min(source.position(), total), total)
                 source.check_finished()
-            except (tarfile.TarError, EOFError, lzma.LZMAError) as error:
+            except archive_errors as error:
                 raise UnsafeArchiveError(
                     f"The archive could not be extracted: {error}"
                 ) from error
+    if top is not None:
+        for link, target in state.links.items():
+            if not _link_stays_inside(link, state.links, top):
+                raise UnsafeArchiveError(f"{link} links outside the build: {target}")
     return validate_extracted(destination)
 
 
 def _check_member(
-    member: tarfile.TarInfo, relative: str, top: str, destination: Path
+    member: tarfile.TarInfo, relative: str, top: str, state: _ExtractState
 ) -> None:
     if not (member.isfile() or member.isdir() or member.issym() or member.islnk()):
         raise UnsafeArchiveError(f"The archive contains a special file: {relative}")
-    top_real = os.path.realpath(destination / top)
-    parent_real = os.path.realpath(destination / posixpath.dirname(relative))
-    if not _inside(parent_real, top_real) and relative != top:
-        raise UnsafeArchiveError(f"{relative} would be written outside the build")
+    parts = relative.split("/")
+    # Nothing may be written through a link, wherever that link points now
+    # or after later members are extracted.
+    for index in range(1, len(parts)):
+        ancestor = "/".join(parts[:index])
+        if ancestor in state.links:
+            raise UnsafeArchiveError(
+                f"{relative} would be written through the link {ancestor}"
+            )
+        if ancestor in state.real_dirs:
+            continue
+        info = state.lstat(ancestor)
+        if info is None:
+            break
+        if stat.S_ISLNK(info.st_mode):
+            raise UnsafeArchiveError(
+                f"{relative} would be written through the link {ancestor}"
+            )
+        if not stat.S_ISDIR(info.st_mode):
+            raise UnsafeArchiveError(f"{relative} is inside a file: {ancestor}")
+        state.real_dirs.add(ancestor)
+    existing = state.lstat(relative)
+    if relative in state.links or (
+        existing is not None and stat.S_ISLNK(existing.st_mode)
+    ):
+        raise UnsafeArchiveError(f"{relative} would replace a link")
+    if existing is not None and stat.S_ISDIR(existing.st_mode) and not member.isdir():
+        raise UnsafeArchiveError(f"{relative} would replace a directory")
     if member.issym():
         link = member.linkname
         lexical = posixpath.normpath(posixpath.join(posixpath.dirname(relative), link))
-        if (
-            link.startswith("/")
-            or not _inside(lexical, top)
-            or not _inside(os.path.realpath(os.path.join(parent_real, link)), top_real)
-        ):
+        if not link or link.startswith("/") or not _inside(lexical, top):
             raise UnsafeArchiveError(f"{relative} links outside the build: {link}")
     elif member.islnk():
         target = _member_path(member.linkname)
-        if not _inside(target, top) or not _inside(
-            os.path.realpath(destination / target), top_real
-        ):
+        if target == relative or target not in state.files:
             raise UnsafeArchiveError(
-                f"{relative} hard-links outside the build: {member.linkname}"
+                f"{relative} hard-links to something that is not a file in the "
+                f"build: {member.linkname}"
             )
-    elif relative != top and not _inside(
-        os.path.realpath(destination / relative), top_real
-    ):
-        raise UnsafeArchiveError(f"{relative} would be written outside the build")
+
+
+def _link_stays_inside(path: str, links: dict[str, str], top: str) -> bool:
+    """Resolve ``path`` through the archive's links; check it stays in ``top``.
+
+    Components that do not exist are taken literally, as the kernel would
+    fail on them rather than go elsewhere. Leaving ``top`` at any step,
+    an absolute target, or a link loop counts as escaping.
+    """
+    pending = list(reversed(path.split("/")))
+    resolved: list[str] = []
+    hops = 0
+    while pending:
+        part = pending.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if len(resolved) <= 1:
+                return False
+            resolved.pop()
+            continue
+        resolved.append(part)
+        target = links.get("/".join(resolved))
+        if target is None:
+            continue
+        hops += 1
+        if hops > MAX_SYMLINK_HOPS or not target or target.startswith("/"):
+            return False
+        resolved.pop()
+        pending.extend(reversed(target.split("/")))
+    return bool(resolved) and resolved[0] == top
 
 
 def validate_extracted(destination: Path) -> Path:
@@ -1005,6 +1111,11 @@ class InstalledBuild:
     has_proton: bool = True
     is_symlink: bool = False
     version: str = ""
+    # Installed by the system package manager (for example pacman's
+    # proton-cachyos-slr) in a read-only folder such as
+    # /usr/share/steam/compatibilitytools.d. Such builds count as installed but
+    # are never removed or updated here.
+    system: bool = False
 
     @property
     def directory_name(self) -> str:
@@ -1047,7 +1158,7 @@ def read_tool_manifest(directory: Path) -> tuple[tuple[str, ...], str]:
             encoding="utf-8", errors="replace"
         ) as handle:
             parsed = vdf.load(handle)
-    except (OSError, ValueError, SyntaxError, TypeError, AttributeError):
+    except OSError, ValueError, SyntaxError, TypeError, AttributeError:
         return (), directory.name
     tools = _ci_get(_ci_get(parsed, "compatibilitytools"), "compat_tools")
     if not isinstance(tools, dict) or not tools:
@@ -1082,10 +1193,37 @@ def _natural_key(value: str) -> list[Any]:
     ]
 
 
+# Folders where distribution packages install Steam compatibility tools. Steam
+# reads them too, so a build there is as usable as one in the Steam install.
+SYSTEM_TOOL_DIRS: tuple[Path, ...] = (
+    Path("/usr/share/steam/compatibilitytools.d"),
+    Path("/usr/local/share/steam/compatibilitytools.d"),
+)
+
+
 def list_installed(target: InstallTarget) -> list[InstalledBuild]:
     """List compatibility tools under a target's compatibilitytools.d."""
+    return _list_tools_dir(target.tools_dir)
+
+
+def list_system_builds(
+    directories: Iterable[Path] | None = None,
+) -> list[InstalledBuild]:
+    """List compatibility tools installed by the system package manager."""
+    builds: list[InstalledBuild] = []
+    seen: set[Path] = set()
+    for directory in SYSTEM_TOOL_DIRS if directories is None else directories:
+        resolved = Path(directory).resolve(strict=False)
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        builds.extend(_list_tools_dir(Path(directory), system=True))
+    return builds
+
+
+def _list_tools_dir(directory: Path, system: bool = False) -> list[InstalledBuild]:
     try:
-        children = list(target.tools_dir.iterdir())
+        children = list(directory.iterdir())
     except OSError:
         return []
     builds: list[InstalledBuild] = []
@@ -1106,6 +1244,7 @@ def list_installed(target: InstallTarget) -> list[InstalledBuild]:
                 (child / "proton").is_file(),
                 child.is_symlink(),
                 version,
+                system,
             )
         )
     builds.sort(key=lambda item: _natural_key(item.directory_name), reverse=True)
@@ -1129,13 +1268,45 @@ def release_names(release: Release) -> set[str]:
     return {_normalized_name(name) for name in names if name}
 
 
+def arch_level(name: str) -> str:
+    """Return the x86-64 microarchitecture level a name ends with ("v3"), or ""."""
+    match = _ARCH_LEVEL_RE.search(archive_stem(name))
+    return match.group(1).casefold() if match else ""
+
+
+def build_arch_level(build: InstalledBuild) -> str:
+    """Return the microarchitecture level of an installed build, or "".
+
+    The ``version`` file only holds the release tag, so the directory and tool
+    names decide.
+    """
+    for name in (build.directory_name, *build.internal_names, build.display_name):
+        level = arch_level(name)
+        if level:
+            return level
+    return ""
+
+
 def installed_build_for(
-    source: BuildSource, release: Release, builds: Iterable[InstalledBuild]
+    source: BuildSource,
+    release: Release,
+    builds: Iterable[InstalledBuild],
+    asset: ReleaseAsset | None = None,
 ) -> InstalledBuild | None:
-    """Return the installed build that corresponds to a release."""
+    """Return the installed build that corresponds to a release.
+
+    With ``asset``, only a build of the same microarchitecture level counts,
+    so Proton-CachyOS's baseline and x86-64-v3 builds of one release are
+    different installs. Without it, a build of any level matches.
+    """
     wanted = release_names(release)
+    level = None if asset is None else arch_level(asset.name)
     for build in builds:
         if build.source_id not in (source.id, None):
+            continue
+        # A system package's folder name doesn't say which CPU level it was
+        # built for, and either way the release is installed.
+        if level is not None and not build.system and build_arch_level(build) != level:
             continue
         if wanted & {_normalized_name(name) for name in build.names()}:
             return build
@@ -1144,7 +1315,9 @@ def installed_build_for(
 
 def infer_variant(source: BuildSource, builds: Iterable[InstalledBuild]) -> str | None:
     """Guess the variant of a source's newest installed build."""
-    mine = [build for build in builds if build.source_id == source.id]
+    mine = [
+        build for build in builds if build.source_id == source.id and not build.system
+    ]
     if not mine or len(source.variants) < 2:
         return None
     names = (mine[0].directory_name, mine[0].version)
@@ -1169,18 +1342,26 @@ def plan_updates(
     feeds: dict[str, ReleaseFeed],
     variants: dict[str, str] | None = None,
 ) -> list[UpdatePlan]:
-    """Plan installing the newest release of each source already in use."""
+    """Plan installing the newest release of each source already in use.
+
+    Only builds in a Steam install count as "in use": a system package is
+    updated by the package manager, so it never starts a download here. It
+    still counts as installed, so a newest release it provides isn't
+    downloaded again.
+    """
     plans: list[UpdatePlan] = []
     for source in SOURCES:
         feed = feeds.get(source.id)
-        if not feed or not any(build.source_id == source.id for build in builds):
+        if not feed or not any(
+            build.source_id == source.id and not build.system for build in builds
+        ):
             continue
         variant = infer_variant(source, builds) or (variants or {}).get(source.id)
         release = newest_release(source, feed.releases, variant)
-        if not release or installed_build_for(source, release, builds):
+        if not release:
             continue
         asset = select_asset(source, release, variant)
-        if asset:
+        if asset and not installed_build_for(source, release, builds, asset):
             plans.append(UpdatePlan(source, release, asset))
     return plans
 
@@ -1221,7 +1402,7 @@ def read_compat_tool_usage(steam_root: Path) -> CompatToolUsage:
     try:
         with config.open(encoding="utf-8", errors="replace") as handle:
             parsed = vdf.load(handle)
-    except (OSError, ValueError, SyntaxError, TypeError, AttributeError):
+    except OSError, ValueError, SyntaxError, TypeError, AttributeError:
         return CompatToolUsage()
     mapping: Any = parsed
     for key in (
@@ -1263,6 +1444,45 @@ class InstallResult:
     verified_by: tuple[str, ...]
 
 
+def sweep_stale_temp_files(
+    tools_dir: Path, max_age: float = STALE_TEMP_SECONDS, now: float | None = None
+) -> list[Path]:
+    """Delete temporary entries an interrupted install or removal left behind.
+
+    Only regular files and directories (never links) named like the entries
+    install_release() and remove_build() create, and not modified for
+    ``max_age`` seconds, are removed. Returns the removed paths.
+    """
+    now = time.time() if now is None else now
+    removed: list[Path] = []
+    try:
+        entries = list(os.scandir(tools_dir))
+    except OSError:
+        return removed
+    for entry in entries:
+        is_file = bool(_TEMP_FILE_RE.fullmatch(entry.name))
+        if not is_file and not _TEMP_DIR_RE.fullmatch(entry.name):
+            continue
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if now - info.st_mtime < max_age:
+            continue
+        path = Path(entry.path)
+        try:
+            if is_file and stat.S_ISREG(info.st_mode):
+                path.unlink()
+            elif not is_file and stat.S_ISDIR(info.st_mode):
+                shutil.rmtree(path)
+            else:
+                continue
+        except OSError:
+            continue
+        removed.append(path)
+    return removed
+
+
 def install_release(
     target: InstallTarget,
     source: BuildSource,
@@ -1278,16 +1498,17 @@ def install_release(
         tools_dir.mkdir(parents=True, exist_ok=True)
     except OSError as error:
         raise ProtonBuildError(f"Could not create {tools_dir}: {error}") from error
+    sweep_stale_temp_files(tools_dir)
     for guess in {archive_stem(asset.name), release.tag}:
         existing = tools_dir / guess
         if guess and not guess.startswith(".") and existing.exists():
             raise AlreadyInstalledError(existing)
 
-    expected = expected_hashes(release, asset, client)
-    hashers = {item.algorithm: hashlib.new(item.algorithm) for item in expected}
     download_path: Path | None = None
     extract_dir: Path | None = None
     try:
+        expected = expected_hashes(release, asset, client)
+        hashers = {item.algorithm: hashlib.new(item.algorithm) for item in expected}
         fd, name = tempfile.mkstemp(prefix=TEMP_PREFIX, suffix=".part", dir=tools_dir)
         download_path = Path(name)
         with os.fdopen(fd, "wb") as handle:
@@ -1313,7 +1534,9 @@ def install_release(
             raise AlreadyInstalledError(destination)
         os.rename(root, destination)
         return InstallResult(destination, tuple(verified))
-    except OSError as error:
+    except ProtonBuildError:
+        raise
+    except (OSError, http.client.HTTPException, *_archive_errors()) as error:
         raise ProtonBuildError(f"Could not install {asset.name}: {error}") from error
     finally:
         if download_path is not None:

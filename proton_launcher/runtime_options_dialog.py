@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import shutil
+from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -20,8 +21,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .gpus import GpuDevice, detect_gpus, nvidia_selectable
+from .dll_overrides_tab import DllOverridesTab
+from .dxvk_tab import DxvkTab
+from .gpus import GpuDevice, detect_gpus, nvidia_selectable, nvidia_vulkan_only
+from .launch_hooks_ui import CommandsTab
 from .models import LaunchProfile
+from .performance_dialog import record_performance_checkbox
 from .upscalers import (
     UPSCALER_SWITCHES,
     detect_lsfg,
@@ -40,7 +45,12 @@ class RuntimeOptionsDialog(QDialog):
         parent=None,
         gpus: list[GpuDevice] | None = None,
         proton_path: str = "",
+        template: bool = False,
+        install_dir: Path | None = None,
     ):
+        """``template=True`` edits Settings → New game defaults: the Commands
+        tab then holds only the wrapper. ``install_dir`` is the game folder
+        the DLL overrides tab scans for drop-in mods."""
         super().__init__(parent)
         self.gpus = detect_gpus() if gpus is None else gpus
         self.proton_path = proton_path or profile.proton_path
@@ -52,6 +62,33 @@ class RuntimeOptionsDialog(QDialog):
         self.tabs.addTab(self._gamescope_tab(profile), "Gamescope")
         self.tabs.addTab(self._troubleshooting_tab(profile), "Troubleshooting")
         self.tabs.addTab(self._upscaling_tab(profile), "Upscaling")
+        # Pre-launch and post-exit commands and the wrapper (launch_hooks.py).
+        self.commands = CommandsTab(profile, template=template)
+        self.tabs.addTab(self.commands, "Commands")
+        # DLL overrides and DXVK/VKD3D-Proton tuning (dll_overrides_tab.py,
+        # dxvk_tab.py); neither applies to native launches.
+        self.dll_tab = DllOverridesTab(
+            profile, install_dir, scan=not template and not profile.use_native_runtime
+        )
+        self.tabs.addTab(self.dll_tab, "DLL overrides")
+        self.dxvk_tab = DxvkTab(profile)
+        self.tabs.addTab(self.dxvk_tab, "DXVK/VKD3D")
+        self.wined3d.toggled.connect(self.dxvk_tab.set_wined3d)
+        self.force_nvapi.toggled.connect(self.dxvk_tab.set_force_nvapi)
+        if profile.enable_gamescope:
+            self.fps_limit.valueChanged.connect(self.dxvk_tab.set_gamescope_fps_limit)
+        if profile.use_native_runtime:
+            for tab in (self.dll_tab, self.dxvk_tab):
+                index = self.tabs.indexOf(tab)
+                self.tabs.setTabEnabled(index, False)
+                self.tabs.setTabToolTip(
+                    index, "These options only apply to Proton and Wine programs"
+                )
+        if template:
+            # DLL overrides name DLLs in one game's folder: not a default.
+            index = self.tabs.indexOf(self.dll_tab)
+            self.tabs.setTabEnabled(index, False)
+            self.tabs.setTabToolTip(index, "DLL overrides are set for each game")
         if profile.launch_wemod:
             self.tabs.setTabEnabled(1, False)
             self.tabs.setTabToolTip(
@@ -125,6 +162,8 @@ class RuntimeOptionsDialog(QDialog):
         form.addRow("Mouse", self.raw_input)
         form.addRow("Controller", self.sdl_input)
         form.addRow("DXVK HUD", self.dxvk_hud)
+        self.record_performance = record_performance_checkbox(profile)
+        form.addRow("MangoHud", self.record_performance)
         return tab
 
     def _gpu_combo(self, profile: LaunchProfile) -> QComboBox:
@@ -152,8 +191,13 @@ class RuntimeOptionsDialog(QDialog):
                 if item is not None and profile.gpu_device.strip().lower() != gpu.slot:
                     item.setEnabled(False)
                 tooltip = (
-                    "The NVIDIA driver cannot target one of several NVIDIA GPUs\n"
-                    + tooltip
+                    "Choosing one of several NVIDIA GPUs needs Mesa's "
+                    "device-select Vulkan layer, which is not installed\n" + tooltip
+                )
+            elif nvidia_vulkan_only(gpu, self.gpus):
+                tooltip = (
+                    "Selects this GPU for Vulkan games (DXVK, VKD3D); OpenGL "
+                    "games use the NVIDIA driver's default GPU\n" + tooltip
                 )
             combo.setItemData(combo.count() - 1, tooltip, Qt.ToolTipRole)
         selected = profile.gpu_device.strip().lower()
@@ -365,6 +409,8 @@ class RuntimeOptionsDialog(QDialog):
 
     def values(self) -> dict[str, object]:
         return {
+            **self.dll_tab.values(),
+            **self.dxvk_tab.values(),
             **{
                 field: checkbox.isChecked()
                 for field, checkbox in self.upscaler_checks.items()
@@ -385,6 +431,7 @@ class RuntimeOptionsDialog(QDialog):
             "enable_wayland_raw_input": self.raw_input.isChecked(),
             "prefer_sdl_input": self.sdl_input.isChecked(),
             "dxvk_hud": str(self.dxvk_hud.currentData()),
+            "record_performance": self.record_performance.isChecked(),
             "gamescope_window_mode": str(self.gamescope_mode.currentData()),
             "gamescope_game_width": self.game_width.value(),
             "gamescope_game_height": self.game_height.value(),
@@ -403,4 +450,5 @@ class RuntimeOptionsDialog(QDialog):
             "enable_proton_log": self.proton_log.isChecked(),
             "force_large_address_aware": self.large_address.isChecked(),
             "wine_debug": self.wine_debug.text(),
+            **self.commands.values(),
         }

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -85,6 +86,14 @@ class UiTests(unittest.TestCase):
     def tearDown(self):
         self.window._force_quit = True
         self.window.close()
+        self.app.processEvents()
+        # Notices queued with QTimer.singleShot (such as the "Cannot launch"
+        # box for a failed forwarded launch) open during the processEvents
+        # above. Close them so they can't take input in later test files.
+        for widget in QApplication.topLevelWidgets():
+            if isinstance(widget, QDialog) and widget.isVisible():
+                widget.close()
+                widget.deleteLater()
         self.app.processEvents()
         self.environment.stop()
         self.directory.cleanup()
@@ -891,6 +900,153 @@ class UiTests(unittest.TestCase):
 
         self.assertTrue(marker.is_file())
         self.assertTrue(game_file.is_file())
+
+    def test_settings_shows_an_explicit_default_proton_as_installed(self):
+        from proton_launcher.settings_dialog import SettingsDialog
+
+        proton = self.window.protons[0]
+        store = self.window.store
+        store.settings["default_proton"] = {
+            "mode": "explicit",
+            "path": str(proton.launcher),
+        }
+        dialog = SettingsDialog(store, self.window.protons, "", [], [], "", None)
+        try:
+            self.assertEqual(dialog.default_proton.currentText(), proton.display_name)
+            self.assertEqual(dialog.default_proton.count(), 2)
+        finally:
+            dialog.deleteLater()
+
+    def test_proton_build_usage_lists_profiles_using_the_build(self):
+        build = self.window.protons[0].root
+        uses = self.window._proton_build_usage(build)
+        self.assertEqual(uses, ["Profile “Default” of Example (via the default)"])
+        self.assertEqual(self.window._proton_build_usage(self.tmp / "Other"), [])
+
+    def test_proton_build_processes_finds_wine_started_from_the_build(self):
+        build = self.tmp / "Build"
+        script = build / "fake-proton"
+        script.parent.mkdir()
+        script.write_text("#!/bin/sh\nsleep 30\n")
+        script.chmod(0o755)
+        process = subprocess.Popen([str(script)])
+        try:
+            deadline = time.monotonic() + 5
+            found = []
+            while not found and time.monotonic() < deadline:
+                found = self.window._proton_build_processes(build)
+            self.assertTrue(found)
+            self.assertEqual(self.window._proton_build_processes(self.tmp / "Bui"), [])
+        finally:
+            process.kill()
+            process.wait()
+
+    def _named_profile_with_edit(self, name="Named", arguments="--edited"):
+        with patch(
+            "proton_launcher.ui.QInputDialog.getText", return_value=(name, True)
+        ):
+            self.window.new_profile()
+        self.assertEqual(self.window.current_profile.name, name)
+        self.window.arguments_edit.setText(arguments)
+        self.assertTrue(self.window.named_profile_dirty)
+        return self.window.current_profile
+
+    def _stored_profiles(self):
+        key = self.window.games[0].key
+        return {item.name: item for item in self.window.store.profiles(key)}
+
+    def test_quitting_asks_to_save_a_named_profile(self):
+        self._named_profile_with_edit()
+        with patch.object(
+            QMessageBox, "question", return_value=QMessageBox.Save
+        ) as question:
+            self.assertTrue(self.window._resolve_unsaved_profile())
+        question.assert_called_once()
+        self.assertEqual(self._stored_profiles()["Named"].arguments, "--edited")
+
+        self.window.arguments_edit.setText("--second")
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Cancel):
+            self.assertFalse(self.window._resolve_unsaved_profile())
+        self.assertEqual(self._stored_profiles()["Named"].arguments, "--edited")
+
+    def test_deleting_an_edited_profile_does_not_bring_it_back(self):
+        self._named_profile_with_edit()
+        with patch.object(
+            QMessageBox, "question", return_value=QMessageBox.Yes
+        ) as question:
+            self.window.delete_profile()
+        question.assert_called_once()
+        self.assertEqual(list(self._stored_profiles()), ["Default"])
+        self.assertEqual(self.window.current_profile.name, "Default")
+
+    def test_new_profile_cancelled_at_the_save_prompt_creates_nothing(self):
+        self._named_profile_with_edit("A")
+        with (
+            patch.object(QMessageBox, "question", return_value=QMessageBox.Cancel),
+            patch("proton_launcher.ui.QInputDialog.getText") as get_text,
+        ):
+            self.window.new_profile()
+        get_text.assert_not_called()
+        self.assertEqual(sorted(self._stored_profiles()), ["A", "Default"])
+        self.assertTrue(self.window.named_profile_dirty)
+
+    def test_saving_edits_of_a_game_that_disappeared(self):
+        self._named_profile_with_edit()
+        key = self.window.games[0].key
+        other = GameEntry(
+            GameSource.SHORTCUT, 7, "Other", self.tmp / "Steam", self.tmp / "Lib"
+        )
+        self.window.games = [other]
+        self.window.game_combo.blockSignals(True)
+        self.window.game_combo.clear()
+        self.window.game_combo.addItem(other.label, other.key)
+        self.window.game_combo.blockSignals(False)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Save):
+            self.window.game_changed()
+        stored = {item.name: item for item in self.window.store.profiles(key)}
+        self.assertEqual(stored["Named"].arguments, "--edited")
+
+    def test_wemod_checkbox_stays_untickable_when_incompatible(self):
+        self.window.wemod_checkbox.setChecked(True)
+        self.window.steam_launch_checkbox.setChecked(True)
+        self.window._wemod_mode_changed()
+        self.assertTrue(self.window.wemod_checkbox.isEnabled())
+        self.window.wemod_checkbox.setChecked(False)
+        self.window._wemod_mode_changed()
+        self.assertFalse(self.window.wemod_checkbox.isEnabled())
+
+    def test_launch_through_steam_needs_no_proton(self):
+        self.window.default_proton = None
+        profile = self.window._profile_from_ui()
+        profile.launch_through_steam = True
+        self.assertEqual(self.window._resolved_profile(profile).proton_path, "")
+
+    def test_console_holds_back_partial_lines_until_complete(self):
+        log = self.tmp / "session.log"
+        log.write_bytes("first line\nhalf é".encode()[:-1])
+        record = MagicMock(id="r1", log_path=str(log), kind="primary")
+        record.game_key = self.window.games[0].key
+        self.window.session_records = {"r1": record}
+        self.window.log_offsets = {"r1": 0}
+        with patch.object(self.window, "_log") as log_line:
+            self.window._tail_session_logs({"r1"})
+            self.assertEqual(
+                [call.args[0] for call in log_line.call_args_list], ["first line"]
+            )
+            with log.open("ab") as handle:
+                handle.write("é".encode()[-1:] + b" done\n")
+            log_line.reset_mock()
+            self.window._tail_session_logs({"r1"})
+            self.assertEqual(
+                [call.args[0] for call in log_line.call_args_list], ["half é done"]
+            )
+            with log.open("ab") as handle:
+                handle.write(b"no newline")
+            log_line.reset_mock()
+            self.window._tail_session_logs(set())
+            self.assertEqual(
+                [call.args[0] for call in log_line.call_args_list], ["no newline"]
+            )
 
 
 class InteractiveRepairTests(unittest.TestCase):

@@ -8,14 +8,14 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
+from . import resources
 from .artwork import game_artwork
 from .models import GameEntry
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-APP_ICON = PROJECT_ROOT / "assets" / "proton-launcher.svg"
+PROJECT_ROOT = resources.CHECKOUT_ROOT
+APP_ICON = resources.data_path("assets", "proton-launcher.svg")
 FILE_PREFIX = "proton-launcher-game-"
 MARKER = "X-Proton-Launcher-Game"
 
@@ -36,7 +36,7 @@ def desktop_dir() -> Path | None:
             timeout=2,
         )
         value = result.stdout.strip()
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError, subprocess.TimeoutExpired:
         value = ""
     path = Path(value) if value else Path.home() / "Desktop"
     return path if path.is_dir() and path != Path.home() else None
@@ -69,10 +69,8 @@ def _escape_value(value: str) -> str:
 
 
 def launcher_command() -> list[str]:
-    run_script = PROJECT_ROOT / "run.sh"
-    if run_script.is_file() and os.access(run_script, os.X_OK):
-        return [str(run_script)]
-    return [sys.executable, "-m", "proton_launcher"]
+    """run.sh in a source checkout, else the installed ``proton-launcher``."""
+    return resources.launcher_command()
 
 
 def render_entry(
@@ -96,7 +94,12 @@ def render_entry(
         f"Name={_escape_value(name)}",
         f"Comment={_escape_value(f'Launch {game.name} with Proton Launcher')}",
         "Exec=" + " ".join(_quote_exec_argument(item) for item in arguments),
-        f"Path={_escape_value(str(PROJECT_ROOT))}",
+        *(
+            # run.sh finds the checkout itself; the folder only helps "-m".
+            [f"Path={_escape_value(str(PROJECT_ROOT))}"]
+            if resources.running_from_checkout()
+            else []
+        ),
         f"Icon={_escape_value(str(icon or APP_ICON))}",
         "Terminal=false",
         "Categories=Game;",

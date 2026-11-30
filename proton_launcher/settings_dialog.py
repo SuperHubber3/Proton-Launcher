@@ -26,8 +26,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .new_game_defaults_dialog import NewGameDefaultsTab
 from .profiles import ConfigStore
 from .proton import DEFAULT_ROOTS
+from .save_backup_dialog import (
+    BackupFolderField,
+    confirm_backup_location_change,
+    games_using_global_location,
+)
+from .save_backups import backup_root
 from .sessions import state_root
 from .steam import DEFAULT_STEAM_ROOTS
 from .wemod_map import (
@@ -167,7 +174,15 @@ class SettingsDialog(QDialog):
             )
         configured = store.settings["default_proton"]
         wanted = (configured["mode"], configured.get("path", ""))
-        index = self.default_proton.findData(wanted)
+        # findData() compares Python tuples by identity, not value.
+        index = next(
+            (
+                item
+                for item in range(self.default_proton.count())
+                if tuple(self.default_proton.itemData(item)) == wanted
+            ),
+            -1,
+        )
         if index < 0 and wanted[0] == "explicit":
             # Keep an explicit choice that is not currently discovered (for
             # example a Proton on an unmounted drive) instead of silently
@@ -196,6 +211,24 @@ class SettingsDialog(QDialog):
         form.addRow("Launcher default Proton", self.default_proton)
         form.addRow("Closing with sessions", self.close_behavior)
         form.addRow("", self.auto_hide)
+        self.backup_folder = BackupFolderField(
+            store.settings.get("save_backup_location", ""), str(backup_root())
+        )
+        form.addRow("Save backup folder", self.backup_folder)
+        self.check_proton_updates = QCheckBox(
+            "Tell me when new versions of my installed Proton builds are released"
+        )
+        self.check_proton_updates.setChecked(
+            store.settings.get("check_proton_updates", True)
+        )
+        form.addRow("", self.check_proton_updates)
+        self.check_missing_games = QCheckBox(
+            "At startup, tell me when a game I used can't be found"
+        )
+        self.check_missing_games.setChecked(
+            store.settings.get("check_missing_games", True)
+        )
+        form.addRow("", self.check_missing_games)
         form.addRow("Session supervision", backend)
         folders = QHBoxLayout()
         for label, path in (
@@ -272,9 +305,33 @@ class SettingsDialog(QDialog):
         )
         overlay_status.setToolTip("\n".join(renderers) or "No renderer files found")
         integration_form.addRow("Steam overlay", overlay_status)
+        # Tools > Set artwork searches SteamGridDB with this key.
+        self.steamgriddb_key = QLineEdit(
+            str(store.settings.get("steamgriddb_api_key", ""))
+        )
+        self.steamgriddb_key.setEchoMode(QLineEdit.PasswordEchoOnEdit)
+        self.steamgriddb_key.setPlaceholderText("Optional, for Tools > Set artwork")
+        integration_form.addRow("SteamGridDB API key", self.steamgriddb_key)
+        steamgriddb_note = QLabel(
+            "Create a key in your SteamGridDB profile preferences. It is stored "
+            "in plain text in the configuration file and sent only to "
+            "SteamGridDB."
+        )
+        steamgriddb_note.setWordWrap(True)
+        integration_form.addRow("", steamgriddb_note)
         self.tabs.addTab(integrations, "Integrations")
+        # What a newly found game's first profile starts with.
+        self.new_game_defaults = NewGameDefaultsTab(
+            dict(store.settings.get("new_game_defaults") or {})
+        )
+        self.tabs.addTab(self.new_game_defaults, "New game defaults")
         self.tabs.setCurrentIndex(
-            {"general": 0, "locations": 1, "integrations": 2}.get(initial_tab, 0)
+            {
+                "general": 0,
+                "locations": 1,
+                "integrations": 2,
+                "new-game-defaults": 3,
+            }.get(initial_tab, 0)
         )
         self._update_map_status()
 
@@ -349,8 +406,26 @@ class SettingsDialog(QDialog):
         )
 
     def _save(self) -> None:
-        mode, path = self.default_proton.currentData()
         settings = self.store.settings
+        try:
+            new_game_defaults = self.new_game_defaults.values()
+        except ValueError as error:
+            self.tabs.setCurrentWidget(self.new_game_defaults)
+            QMessageBox.warning(self, "New game defaults", str(error))
+            return
+        backup_folder = self.backup_folder.value()
+        if not confirm_backup_location_change(
+            self,
+            games_using_global_location(self.store.data["games"]),
+            settings.get("save_backup_location", ""),
+            backup_folder,
+        ):
+            return
+        settings["save_backup_location"] = backup_folder
+        settings["check_proton_updates"] = self.check_proton_updates.isChecked()
+        settings["check_missing_games"] = self.check_missing_games.isChecked()
+        settings["new_game_defaults"] = new_game_defaults
+        mode, path = self.default_proton.currentData()
         settings["default_proton"] = {"mode": mode, "path": path}
         settings["close_behavior"] = self.close_behavior.currentData()
         settings["auto_hide_after_launch"] = self.auto_hide.isChecked()
@@ -358,6 +433,7 @@ class SettingsDialog(QDialog):
         settings["custom_libraries"] = self.library_editor.values()
         settings["custom_proton_locations"] = self.proton_editor.values()
         settings["wemod_launcher_path"] = self.wemod_path.text().strip()
+        settings["steamgriddb_api_key"] = self.steamgriddb_key.text().strip()
         self.store.save()
         self.refresh_callback()
         self.accept()

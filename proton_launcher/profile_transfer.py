@@ -7,6 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .launch_hooks import COMMAND_FIELDS, configured_commands, describe_commands
 from .models import GameEntry, LaunchProfile, ProtonInstallation
 from .profiles import ConfigValidator
 from .util import expanded_path
@@ -16,6 +17,18 @@ EXPORT_VERSION = 1
 # Paths inside the game's install folder are stored relative to it.
 INSTALL_RELATIVE_FIELDS = ("executable", "working_directory", "followup_executable")
 MACHINE_FIELDS = ("gpu_device",)
+# Start of the note import_profile adds when it leaves out host commands.
+DROPPED_COMMANDS_NOTE = "Commands in the file were not imported"
+
+
+def exported_commands(document: Any) -> dict[str, str]:
+    """Host commands (pre-launch, post-exit, wrapper) in a profile export.
+
+    They run arbitrary programs, so importing them needs the user's explicit
+    consent after seeing them; import_profile leaves them out by default.
+    """
+    raw = document.get("profile") if isinstance(document, dict) else None
+    return configured_commands(raw) if isinstance(raw, dict) else {}
 
 
 def _relative_to(value: str, root: Path | None) -> str | None:
@@ -33,7 +46,8 @@ def export_profile(
     protons: list[ProtonInstallation] | None = None,
 ) -> dict[str, Any]:
     data = profile.to_dict()
-    for name in ("id", "game_key"):
+    # A profile prefix is an absolute folder on this machine.
+    for name in ("id", "game_key", "profile_prefix"):
         data.pop(name, None)
     relative: dict[str, str] = {}
     for name in INSTALL_RELATIVE_FIELDS:
@@ -42,12 +56,10 @@ def export_profile(
             relative[name] = rebased
     proton_name = ""
     if profile.proton_path:
+        # expanded_path resolves symlinks; discovered launchers may not be.
+        wanted = expanded_path(profile.proton_path)
         proton = next(
-            (
-                item
-                for item in protons or []
-                if str(item.launcher) == str(expanded_path(profile.proton_path))
-            ),
+            (item for item in protons or [] if expanded_path(item.launcher) == wanted),
             None,
         )
         proton_name = proton.display_name if proton else ""
@@ -70,8 +82,13 @@ def import_profile(
     game: GameEntry,
     existing_names: set[str],
     protons: list[ProtonInstallation] | None = None,
+    keep_commands: bool = False,
 ) -> tuple[LaunchProfile, list[str]]:
-    """Build a new profile for ``game``; returns it with notes for the user."""
+    """Build a new profile for ``game``; returns it with notes for the user.
+
+    Host commands from the file are dropped unless ``keep_commands`` is True,
+    which the caller passes only after showing them (exported_commands).
+    """
     if not isinstance(document, dict) or document.get("format") != EXPORT_FORMAT:
         raise ValueError("This file is not a Proton Launcher profile export")
     if document.get("version") != EXPORT_VERSION:
@@ -93,6 +110,23 @@ def import_profile(
     data["game_key"] = game.key
     for name in MACHINE_FIELDS:
         data[name] = defaults[name]
+    # Exports leave the profile prefix out; a hand-edited file may not.
+    if isinstance(raw.get("profile_prefix"), str) and raw["profile_prefix"].strip():
+        notes.append(
+            "The exported profile used its own prefix folder "
+            f"({raw['profile_prefix'].strip()}); the imported profile uses the "
+            "game's prefix"
+        )
+    data["profile_prefix"] = ""
+    commands = configured_commands(raw)
+    if commands and not keep_commands:
+        for name in COMMAND_FIELDS:
+            data[name] = defaults[name]
+        notes.append(
+            f"{DROPPED_COMMANDS_NOTE} (enter them under Configure → Commands "
+            "if you trust them):\n"
+            + "\n".join(f"  {line}" for line in describe_commands(commands))
+        )
     relative = document.get("install_relative")
     if isinstance(relative, dict) and game.install_dir is not None:
         for name, value in relative.items():

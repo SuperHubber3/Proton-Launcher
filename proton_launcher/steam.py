@@ -8,6 +8,7 @@ from typing import Any
 import vdf
 
 from .models import DiscoveryIssue, GameEntry, GameSource, SteamLaunchOption
+from .steam_shortcuts import is_launcher_shortcut
 from .util import expanded_path, unquote_path
 from .vdf_edit import atomic_write, replace_scalar_values
 
@@ -54,17 +55,54 @@ def set_manifest_state_flags(game: GameEntry, state_flags: int = 4) -> Path:
         )
         # The byte-level editor can compute a wrong span on unusual content
         # (for example a value ending in a lone backslash); prove the edited
-        # document still parses to the intended change before writing it.
-        try:
-            reparsed = vdf.loads(updated.decode("utf-8", errors="replace"))
-        except (SyntaxError, TypeError, AttributeError, ValueError) as error:
-            raise ValueError(f"The edited manifest no longer parses: {error}")
-        if str(reparsed.get("AppState", {}).get("StateFlags", "")) != str(state_flags):
-            raise ValueError("The manifest edit could not be verified")
+        # document parses to the original one with only StateFlags changed.
+        _verify_state_flags_edit(original, updated, str(state_flags))
         atomic_write(manifest, updated)
     except (OSError, ValueError) as error:
         raise ValueError(f"Could not update {manifest}: {error}") from error
     return manifest
+
+
+def _vdf_pairs(node: Any) -> Any:
+    """Turn a parsed VDF object into nested key/value lists, keeping duplicates."""
+    if isinstance(node, dict):
+        return [(str(key), _vdf_pairs(value)) for key, value in node.items()]
+    return node
+
+
+def _split_state_flags(pairs: list[tuple[str, Any]]) -> tuple[list[Any], list[Any]]:
+    """Separate direct AppState StateFlags values from the rest of a manifest."""
+    rest: list[Any] = []
+    flags: list[Any] = []
+    for key, value in pairs:
+        if key.casefold() == "appstate" and isinstance(value, list):
+            kept = []
+            for child_key, child_value in value:
+                if child_key.casefold() == "stateflags":
+                    flags.append(child_value)
+                else:
+                    kept.append((child_key, child_value))
+            value = kept
+        rest.append((key, value))
+    return rest, flags
+
+
+def _verify_state_flags_edit(original: bytes, updated: bytes, wanted: str) -> None:
+    parsed: list[list[tuple[str, Any]]] = []
+    for data in (original, updated):
+        try:
+            document = vdf.loads(
+                data.decode("utf-8", errors="replace"),
+                mapper=vdf.VDFDict,
+                merge_duplicate_keys=False,
+            )
+        except (SyntaxError, TypeError, AttributeError, ValueError) as error:
+            raise ValueError(f"The manifest does not parse: {error}") from error
+        parsed.append(_vdf_pairs(document))
+    original_rest, _ = _split_state_flags(parsed[0])
+    updated_rest, updated_flags = _split_state_flags(parsed[1])
+    if updated_flags != [wanted] or updated_rest != original_rest:
+        raise ValueError("The manifest edit could not be verified")
 
 
 def discover_steam_roots(custom: list[str] | None = None) -> list[Path]:
@@ -88,7 +126,7 @@ def discover_libraries(steam_root: Path, custom: list[str] | None = None) -> lis
             for entry in folders.values()
             if isinstance(entry, dict) and entry.get("path")
         )
-    except (OSError, ValueError, KeyError):
+    except OSError, ValueError, KeyError:
         pass
     values.extend(expanded_path(path) for path in custom or [])
     result: list[Path] = []
@@ -272,13 +310,46 @@ def _supported_launch_options(data: dict[str, Any]) -> list[SteamLaunchOption]:
     return result
 
 
+# Steam's "Steam Play 2.0 manifests" app lists which compatibility tool or
+# Steam Linux Runtime container each app is forced to use.
+COMPAT_MANIFEST_APP_ID = 891390
+
+
+def _linux_runtime_mappings(mappings: Any) -> str:
+    """Return the Linux runtime tool named by an ``app_mappings`` block."""
+    if not isinstance(mappings, dict):
+        return ""
+    entries = [mappings] if "tool" in mappings else mappings.values()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        tool = str(entry.get("tool", "")).strip()
+        platform = str(entry.get("platform", "linux")).strip().casefold()
+        if platform == "linux" and tool.casefold().startswith("steamlinuxruntime"):
+            return tool
+    return ""
+
+
 def parse_appinfo_launches(
     path: Path, wanted_app_ids: set[int]
 ) -> dict[int, list[SteamLaunchOption]]:
     """Read supported launch choices from Steam appinfo V29."""
+    return parse_appinfo(path, wanted_app_ids)[0]
+
+
+def parse_appinfo(
+    path: Path, wanted_app_ids: set[int]
+) -> tuple[dict[int, list[SteamLaunchOption]], dict[int, str]]:
+    """Read launch choices and required Linux runtimes from Steam appinfo V29.
+
+    The runtime map holds tool names such as ``SteamLinuxRuntime_sniper``. An
+    app's own ``config/app_mappings`` wins over Steam's global mapping list.
+    """
     result: dict[int, list[SteamLaunchOption]] = {}
+    own_runtimes: dict[int, str] = {}
+    global_runtimes: dict[int, str] = {}
     if not wanted_app_ids or not path.is_file():
-        return result
+        return result, {}
     file_size = path.stat().st_size
     with path.open("rb") as handle:
         header = handle.read(8)
@@ -326,8 +397,49 @@ def parse_appinfo_launches(
                 options = _supported_launch_options(data)
                 if options:
                     result[app_id] = options
+                config = data.get("config", {})
+                if isinstance(config, dict):
+                    runtime = _linux_runtime_mappings(config.get("app_mappings"))
+                    if runtime:
+                        own_runtimes[app_id] = runtime
+            elif app_id == COMPAT_MANIFEST_APP_ID:
+                handle.seek(start + 68)
+                data = _load_key_table_vdf(handle, keys).get("appinfo", {})
+                extended = data.get("extended", {})
+                mappings = (
+                    extended.get("app_mappings", {})
+                    if isinstance(extended, dict)
+                    else {}
+                )
+                if isinstance(mappings, dict):
+                    for key, entry in mappings.items():
+                        if not str(key).isdigit() or int(key) not in wanted_app_ids:
+                            continue
+                        runtime = _linux_runtime_mappings(entry)
+                        if runtime:
+                            global_runtimes[int(key)] = runtime
             handle.seek(end)
-    return result
+    return result, {**global_runtimes, **own_runtimes}
+
+
+def find_linux_runtime(libraries: list[Path], tool: str) -> Path | None:
+    """Locate an installed Steam Linux Runtime container by its tool name."""
+    wanted = tool.strip().casefold()
+    if not wanted:
+        return None
+    for library in libraries:
+        common = library / "steamapps" / "common"
+        try:
+            candidates = list(common.iterdir())
+        except OSError:
+            continue
+        for candidate in candidates:
+            if (
+                candidate.name.casefold() == wanted
+                and (candidate / "_v2-entry-point").is_file()
+            ):
+                return candidate
+    return None
 
 
 def _resolve_install_path(install_dir: Path, value: str) -> str:
@@ -362,7 +474,7 @@ def _case_insensitive_path(root: Path, relative: str) -> Path:
                 for child in current.iterdir()
                 if child.name.casefold() == part.casefold()
             )
-        except (OSError, StopIteration):
+        except OSError, StopIteration:
             return direct
         current = match
     return current
@@ -414,10 +526,24 @@ def parse_shortcuts(
     path: Path, steam_root: Path, libraries: list[Path]
 ) -> list[GameEntry]:
     with path.open("rb") as handle:
-        shortcuts = vdf.binary_load(handle).get("shortcuts", {})
+        try:
+            document = vdf.binary_load(handle)
+        except (SyntaxError, TypeError, ValueError, struct.error) as error:
+            raise ValueError(f"Malformed shortcuts file {path}: {error}") from error
+    shortcuts = document.get("shortcuts") if isinstance(document, dict) else None
+    if not isinstance(shortcuts, dict):
+        return []
     result: list[GameEntry] = []
     for item in shortcuts.values():
-        app_id = int(item["appid"]) & 0xFFFFFFFF
+        if not isinstance(item, dict):
+            continue
+        if is_launcher_shortcut(item):
+            # "Add to Steam" shortcuts run this launcher for a listed game.
+            continue
+        try:
+            app_id = int(item["appid"]) & 0xFFFFFFFF
+        except KeyError, TypeError, ValueError:
+            continue
         library = steam_root
         for candidate in libraries:
             if (candidate / "steamapps" / "compatdata" / str(app_id)).exists():
@@ -431,7 +557,8 @@ def parse_shortcuts(
                 steam_root,
                 library,
                 None,
-                unquote_path(str(item.get("exe", ""))),
+                # Current Steam clients write "Exe"; older ones "exe".
+                unquote_path(str(item.get("exe") or item.get("Exe") or "")),
                 unquote_path(str(item.get("StartDir", ""))),
             )
         )
@@ -457,7 +584,7 @@ def discover_games(
             if manifest.stem.removeprefix("appmanifest_").isdigit()
         }
         try:
-            launch_options = parse_appinfo_launches(
+            launch_options, linux_runtimes = parse_appinfo(
                 root / "appcache" / "appinfo.vdf", app_ids
             )
         except (
@@ -468,7 +595,7 @@ def discover_games(
             SyntaxError,
             IndexError,
         ) as exc:
-            launch_options = {}
+            launch_options, linux_runtimes = {}, {}
             issues.append(
                 DiscoveryIssue(
                     root / "appcache" / "appinfo.vdf",
@@ -482,6 +609,10 @@ def discover_games(
                     game = parse_manifest(
                         manifest, root, library, launch_options.get(manifest_id)
                     )
+                    runtime = linux_runtimes.get(manifest_id, "")
+                    if game and runtime:
+                        game.linux_runtime = runtime
+                        game.linux_runtime_dir = find_linux_runtime(libraries, runtime)
                     if game and game.key not in seen:
                         games.append(game)
                         seen.add(game.key)
@@ -495,7 +626,14 @@ def discover_games(
                     if game.key not in seen:
                         games.append(game)
                         seen.add(game.key)
-            except (OSError, ValueError, KeyError) as exc:
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                SyntaxError,
+                struct.error,
+            ) as exc:
                 issues.append(
                     DiscoveryIssue(shortcuts, f"Could not parse shortcuts: {exc}")
                 )

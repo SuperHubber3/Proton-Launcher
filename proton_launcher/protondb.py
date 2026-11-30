@@ -15,8 +15,11 @@ from .models import GameEntry, GameSource
 SUMMARY_URL = "https://www.protondb.com/api/v1/reports/summaries/{app_id}.json"
 GAME_URL = "https://www.protondb.com/app/{app_id}"
 MAX_APP_ID = 0xFFFFFFFF
-METADATA_SEARCH_DEPTH = 5
-METADATA_SEARCH_DIRECTORY_LIMIT = 2_000
+# A shortcut's folder with more subfolders than this is not one game's folder.
+METADATA_SUBDIRECTORY_LIMIT = 64
+# Unreal Engine games keep their real binaries (and crack metadata) in
+# <Project>/Binaries/Win64 below the bootstrap executable.
+UNREAL_BINARY_DIRECTORIES = (("Binaries", "Win64"), ("Binaries", "Win32"))
 CACHE_VERSION = 1
 CACHE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 CACHE_RETENTION_SECONDS = 90 * 24 * 60 * 60
@@ -38,7 +41,7 @@ class ProtonDBCache:
     def _load(self) -> None:
         try:
             value = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except OSError, json.JSONDecodeError:
             return
         if not isinstance(value, dict) or value.get("version") != CACHE_VERSION:
             return
@@ -51,7 +54,7 @@ class ProtonDBCache:
                 continue
             try:
                 app_id = int(raw_app_id)
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 continue
             rating = raw_entry.get("rating")
             fetched_at = raw_entry.get("fetched_at")
@@ -126,7 +129,7 @@ def game_url(app_id: int) -> str:
 def parse_rating(data: bytes) -> str | None:
     try:
         payload = json.loads(data)
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except UnicodeDecodeError, json.JSONDecodeError:
         return None
     tier = payload.get("tier") if isinstance(payload, dict) else None
     if not isinstance(tier, str) or not tier.strip():
@@ -165,21 +168,71 @@ def _metadata_file(directory: Path, wanted: str) -> Path | None:
         return None
 
 
-def _nested_metadata_files(directory: Path, wanted: str):
-    if not directory.is_dir():
-        return
-    visited = 0
-    for current, children, files in os.walk(directory):
-        visited += 1
-        if visited > METADATA_SEARCH_DIRECTORY_LIMIT:
-            return
-        depth = len(Path(current).relative_to(directory).parts)
-        if depth >= METADATA_SEARCH_DEPTH:
-            children.clear()
-        children.sort(key=str.casefold)
-        for name in sorted(files, key=str.casefold):
-            if name.casefold() == wanted.casefold():
-                yield Path(current) / name
+def _child_directory(directory: Path, name: str) -> Path | None:
+    try:
+        return next(
+            (
+                path
+                for path in directory.iterdir()
+                if path.name.casefold() == name.casefold() and path.is_dir()
+            ),
+            None,
+        )
+    except OSError:
+        return None
+
+
+def _nearby_directories(directory: Path) -> list[Path]:
+    """Folders next to a shortcut's executable that belong to the same game.
+
+    Only direct subfolders and the Unreal Engine ``<Project>/Binaries/Win64``
+    layout are searched. Home folders, the filesystem root and folders with
+    many subfolders (a library of several games) are not searched at all.
+    """
+    try:
+        resolved = directory.resolve(strict=False)
+        home = Path.home().resolve(strict=False)
+    except OSError, RuntimeError:
+        return []
+    if resolved == Path(resolved.anchor) or home.is_relative_to(resolved):
+        return []
+    children: list[Path] = []
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                try:
+                    is_directory = entry.is_dir()
+                except OSError:
+                    continue
+                if not is_directory:
+                    continue
+                if len(children) >= METADATA_SUBDIRECTORY_LIMIT:
+                    return []
+                children.append(Path(entry.path))
+    except OSError:
+        return []
+    children.sort(key=lambda path: path.name.casefold())
+    result: list[Path] = []
+    for child in children:
+        result.append(child)
+        for parts in UNREAL_BINARY_DIRECTORIES:
+            current: Path | None = child
+            for part in parts:
+                current = _child_directory(current, part) if current else None
+            if current:
+                result.append(current)
+    return result
+
+
+def _unique_nearby_app_id(directories: list[Path], wanted: str, read_app_id):
+    """The app ID found near the executable, if every match agrees on it."""
+    found = set()
+    for directory in directories:
+        metadata = _metadata_file(directory, wanted)
+        app_id = read_app_id(metadata) if metadata else None
+        if app_id:
+            found.add(app_id)
+    return found.pop() if len(found) == 1 else None
 
 
 def _online_fix_app_id(path: Path) -> int | None:
@@ -191,7 +244,7 @@ def _online_fix_app_id(path: Path) -> int | None:
             "",
         )
         return _app_id(parser.get(main, "RealAppId", fallback="")) if main else None
-    except (OSError, configparser.Error):
+    except OSError, configparser.Error:
         return None
 
 
@@ -206,10 +259,12 @@ def protondb_app_id(game: GameEntry) -> int | None:
     if game.source == GameSource.STEAM:
         return game.app_id
 
+    # Other launchers' games have no Steam app ID of their own (their app_id
+    # is a local number); like shortcuts, only files next to the game name one.
     directories: list[Path] = []
     executable_directory: Path | None = None
     for value, use_parent in (
-        (game.shortcut_exe, True),
+        (game.shortcut_exe if game.source.is_steam else game.default_executable, True),
         (game.shortcut_start_dir, False),
     ):
         path = _linux_path(value)
@@ -226,22 +281,15 @@ def protondb_app_id(game: GameEntry) -> int | None:
             app_id = _online_fix_app_id(online_fix)
             if app_id:
                 return app_id
-    if executable_directory:
-        for online_fix in _nested_metadata_files(executable_directory, "OnlineFix.ini"):
-            app_id = _online_fix_app_id(online_fix)
-            if app_id:
-                return app_id
+    nearby = _nearby_directories(executable_directory) if executable_directory else []
+    # Several games in nearby folders make the match ambiguous; skip it then.
+    app_id = _unique_nearby_app_id(nearby, "OnlineFix.ini", _online_fix_app_id)
+    if app_id:
+        return app_id
     for directory in directories:
         steam_appid = _metadata_file(directory, "steam_appid.txt")
         if steam_appid:
             app_id = _steam_app_id(steam_appid)
             if app_id:
                 return app_id
-    if executable_directory:
-        for steam_appid in _nested_metadata_files(
-            executable_directory, "steam_appid.txt"
-        ):
-            app_id = _steam_app_id(steam_appid)
-            if app_id:
-                return app_id
-    return None
+    return _unique_nearby_app_id(nearby, "steam_appid.txt", _steam_app_id)

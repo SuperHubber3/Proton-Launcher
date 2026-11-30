@@ -51,7 +51,7 @@ def load_cached_mapping(
     cache_path = path or mapping_file()
     try:
         value = json.loads(cache_path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError):
+    except FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError:
         return None
     if (
         not isinstance(value, dict)
@@ -79,7 +79,7 @@ def save_cached_mapping(mapping: WeModGameMapping, path: Path | None = None) -> 
         # A transient read failure must not rewrite the cache with only the
         # current game; corrupt content (handled below) is different.
         return
-    except (UnicodeError, json.JSONDecodeError):
+    except UnicodeError, json.JSONDecodeError:
         value = {}
     if (
         not isinstance(value, dict)
@@ -174,7 +174,7 @@ def _write_batch_values(payload: bytes) -> Iterator[tuple[int, bytes, bytes | No
             elif record_type != 0:
                 raise ValueError("unknown LevelDB write type")
             yield sequence + index, key, value
-    except (IndexError, ValueError):
+    except IndexError, ValueError:
         return
 
 
@@ -207,7 +207,7 @@ def read_global_store(leveldb: Path) -> dict[str, Any] | None:
         return None
     try:
         value = json.loads(_decode_local_storage_value(latest[1]))
-    except (UnicodeError, ValueError, json.JSONDecodeError):
+    except UnicodeError, ValueError, json.JSONDecodeError:
         return None
     return value if isinstance(value, dict) else None
 

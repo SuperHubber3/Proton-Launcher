@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Find artwork Steam has already cached locally; never downloads."""
+"""Find artwork for a game: the user's own image, then local caches.
+
+Order: a custom image (custom_artwork.py), Steam's custom grid images, Steam's
+library cache, and for imported games the images Heroic or Lutris cached
+(launcher_artwork.py). Nothing here downloads.
+"""
 
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
+from .custom_artwork import custom_artwork
+from .launcher_artwork import launcher_artwork
 from .models import GameEntry, GameSource
 
 ICON_NAME = re.compile(r"^[0-9a-f]{40}\.(?:jpg|png|ico)$")
@@ -82,6 +89,12 @@ def _grid_artwork(steam_root: Path, app_id: int, kind: str) -> Path | None:
 
 def game_artwork(game: GameEntry, kind: str) -> Path | None:
     """Return a cached image for ``kind`` (icon, header, capsule, hero, logo)."""
+    chosen = custom_artwork(game.key, kind)
+    if chosen:
+        return chosen
+    if not game.source.is_steam:
+        # Steam has no artwork for games it does not know.
+        return launcher_artwork(game, kind)
     custom = _grid_artwork(game.steam_root, game.app_id, kind)
     if custom:
         return custom

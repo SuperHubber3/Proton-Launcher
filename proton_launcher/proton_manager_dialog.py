@@ -50,6 +50,7 @@ from .proton_builds import (
     install_release,
     installed_build_for,
     list_installed,
+    list_system_builds,
     newest_release,
     plan_updates,
     read_compat_tool_usage,
@@ -57,14 +58,25 @@ from .proton_builds import (
     remove_build,
     select_asset,
     supports_x86_64_v3,
+    sweep_stale_temp_files,
 )
+from .proton_updates import BuildUpdate
 
 RELEASES_SHOWN = 10
 RESTART_NOTE = "Restart Steam after installing or removing builds so it sees them."
 _ROLE = Qt.ItemDataRole.UserRole
+SYSTEM_BUILD_NOTE = (
+    "Installed by your system's package manager. Update or remove it there "
+    "(for example with pacman); Proton Launcher leaves it alone."
+)
 # Tasks stay referenced until the GUI thread has handled their result, so
 # their signal objects are never destroyed from a worker thread.
 _ACTIVE_TASKS: set[_Task] = set()
+
+UsageProvider = Callable[[Path], list[str]]
+"""Called with an installed build's directory, such as
+``~/.steam/root/compatibilitytools.d/GE-Proton10-1`` (as listed, not resolved).
+Returns human-readable descriptions, one per use."""
 
 
 class _TaskSignals(QObject):
@@ -105,7 +117,19 @@ class ProtonManagerDialog(QDialog):
 
     ``buildsChanged`` is emitted after every successful install or removal,
     and ``changed`` stays True afterwards, so the caller can rescan its
-    Proton installations.
+    Proton installations. Closing the dialog while a task runs cancels it if
+    it can be cancelled and closes once the task has ended, so ``exec()``
+    returns only after every change has finished and ``changed`` is final.
+
+    ``usage_provider`` lists Proton Launcher's own uses of a build, such as
+    "Profile 'Default' of Elden Ring"; they are shown when removing it.
+    ``running_provider`` lists running games or tools that use a build, such
+    as "Elden Ring is running"; a build with any is not removed. Both take the
+    build's directory (see ``UsageProvider``).
+
+    ``highlight`` lists new releases to point out, from the startup update
+    notice: the Available tab opens on them, Proton-CachyOS switches to the
+    update's variant, and the first one is selected once releases load.
     """
 
     buildsChanged = Signal()
@@ -118,6 +142,10 @@ class ProtonManagerDialog(QDialog):
         cpu_flags: Iterable[str] | None = None,
         targets: list[InstallTarget] | None = None,
         auto_refresh: bool = True,
+        *,
+        usage_provider: UsageProvider | None = None,
+        running_provider: UsageProvider | None = None,
+        highlight: Iterable[BuildUpdate] | None = None,
     ):
         super().__init__(parent)
         self.setWindowTitle("Proton builds")
@@ -132,6 +160,9 @@ class ProtonManagerDialog(QDialog):
         self._task: _Task | None = None
         self._task_label = ""
         self._on_task_done: Callable[[Any], None] | None = None
+        self._pending_close: int | None = None
+        self.usage_provider = usage_provider
+        self.running_provider = running_provider
 
         flags = read_cpu_flags() if cpu_flags is None else frozenset(cpu_flags)
         self.has_x86_64_v3 = supports_x86_64_v3(flags)
@@ -140,6 +171,15 @@ class ProtonManagerDialog(QDialog):
             for source in SOURCES
             if len(source.variants) > 1
         }
+        self.highlight: list[BuildUpdate] = list(highlight or ())
+        for update in self.highlight:
+            source = SOURCES_BY_ID.get(update.source_id)
+            if (
+                source is not None
+                and source.id in self.variants
+                and any(variant.id == update.variant_id for variant in source.variants)
+            ):
+                self.variants[source.id] = update.variant_id
 
         self.target_combo = QComboBox()
         for target in self.targets:
@@ -274,7 +314,10 @@ class ProtonManagerDialog(QDialog):
     @Slot()
     def _rescan_installed(self, *_args) -> None:
         target = self.current_target()
-        self.builds = list_installed(target) if target else []
+        self.builds = [
+            *(list_installed(target) if target else []),
+            *list_system_builds(),
+        ]
         self.usage = (
             read_compat_tool_usage(target.steam_root) if target else CompatToolUsage()
         )
@@ -291,13 +334,21 @@ class ProtonManagerDialog(QDialog):
             item = QTreeWidgetItem(
                 [
                     build.display_name,
-                    build.source_name,
+                    (
+                        f"{build.source_name} (system package)"
+                        if build.system
+                        else build.source_name
+                    ),
                     build.version,
                     self._usage(build).label,
                 ]
             )
             item.setData(0, _ROLE, str(build.path))
-            item.setToolTip(0, str(build.path))
+            tooltip = str(build.path)
+            if build.system:
+                tooltip += "\n" + SYSTEM_BUILD_NOTE
+            for column in range(item.columnCount()):
+                item.setToolTip(column, tooltip)
             self.installed_tree.addTopLevelItem(item)
             if selected == build.path:
                 item.setSelected(True)
@@ -308,13 +359,22 @@ class ProtonManagerDialog(QDialog):
         self._update_buttons()
 
     def _release_status(
-        self, source: BuildSource, release: Release, newest: Release | None
+        self,
+        source: BuildSource,
+        release: Release,
+        newest: Release | None,
+        asset: ReleaseAsset,
     ) -> str:
-        installed = installed_build_for(source, release, self.builds)
+        installed = installed_build_for(source, release, self.builds, asset)
         parts = []
         if newest is not None and release.tag == newest.tag:
             parts.append("Newest")
-        parts.append("Installed" if installed else "Not installed")
+        if installed is None:
+            parts.append("Not installed")
+        else:
+            parts.append(
+                "Installed (system package)" if installed.system else "Installed"
+            )
         if release.prerelease:
             parts.append("pre-release")
         return ", ".join(parts)
@@ -326,10 +386,15 @@ class ProtonManagerDialog(QDialog):
             return "Loading…" if self.is_busy() else "Not loaded"
         if newest is None:
             return "No installable release"
-        if installed_build_for(source, newest, self.builds):
+        asset = select_asset(source, newest, self.variants.get(source.id))
+        if installed_build_for(source, newest, self.builds, asset):
             return "Newest installed"
-        if any(build.source_id == source.id for build in self.builds):
+        if any(
+            build.source_id == source.id and not build.system for build in self.builds
+        ):
             return f"Update available: {newest.tag}"
+        if any(build.source_id == source.id and build.system for build in self.builds):
+            return "System package installed; update it with your package manager"
         return ""
 
     def _populate_available(self) -> None:
@@ -356,7 +421,7 @@ class ProtonManagerDialog(QDialog):
                         release.published_date,
                         format_size(asset.size) if asset else "",
                         (
-                            self._release_status(source, release, newest)
+                            self._release_status(source, release, newest, asset)
                             if asset
                             else "No x86-64 download"
                         ),
@@ -414,7 +479,7 @@ class ProtonManagerDialog(QDialog):
         selection = self._selected_release()
         if selection is None:
             return None
-        return installed_build_for(selection[0], selection[1], self.builds)
+        return installed_build_for(*selection[:2], self.builds, selection[2])
 
     def _update_plans(self) -> list[UpdatePlan]:
         return plan_updates(self.builds, self.feeds, self.variants)
@@ -426,11 +491,14 @@ class ProtonManagerDialog(QDialog):
         selection = self._selected_release() if self.tabs.currentIndex() == 0 else None
         installable = bool(
             selection
-            and not installed_build_for(selection[0], selection[1], self.builds)
+            and not installed_build_for(*selection[:2], self.builds, selection[2])
         )
         build = self._selected_build()
         self.install_button.setEnabled(idle and has_target and installable)
-        self.remove_button.setEnabled(idle and build is not None)
+        self.remove_button.setEnabled(idle and build is not None and not build.system)
+        self.remove_button.setToolTip(
+            SYSTEM_BUILD_NOTE if build is not None and build.system else ""
+        )
         self.update_button.setEnabled(
             idle and has_target and bool(self._update_plans())
         )
@@ -445,6 +513,7 @@ class ProtonManagerDialog(QDialog):
         label: str,
         function: Callable[[Callable, Callable[[], bool]], Any],
         on_done: Callable[[Any], None],
+        cancellable: bool = True,
     ) -> None:
         task = _Task(function)
         task.signals.progress.connect(self._task_progress)
@@ -457,7 +526,7 @@ class ProtonManagerDialog(QDialog):
         self.status_label.setText(label)
         self.progress.setRange(0, 0)
         self.progress.setFormat(label)
-        self.cancel_button.setEnabled(True)
+        self.cancel_button.setEnabled(cancellable)
         self.progress_row.show()
         self._update_buttons()
         _ACTIVE_TASKS.add(task)
@@ -476,7 +545,7 @@ class ProtonManagerDialog(QDialog):
 
     @Slot()
     def cancel_task(self) -> None:
-        if self._task is not None:
+        if self._task is not None and self.cancel_button.isEnabled():
             self._task.cancel_event.set()
             self.cancel_button.setEnabled(False)
             self.progress.setFormat("Cancelling…")
@@ -508,23 +577,42 @@ class ProtonManagerDialog(QDialog):
         callback = self._end_task()
         if callback:
             callback(result)
+        self._close_if_pending()
 
     @Slot(str)
     def _task_failed(self, message: str) -> None:
         self._end_task()
         self.status_label.setText(message)
-        if self.isVisible():
+        if self._can_show_messages():
             QMessageBox.warning(self, "Proton builds", message)
+        self._close_if_pending()
 
     @Slot()
     def _task_cancelled(self) -> None:
         self._end_task()
         self.status_label.setText("Cancelled.")
         self._rescan_installed()
+        self._close_if_pending()
+
+    def _can_show_messages(self) -> bool:
+        return self.isVisible() and self._pending_close is None
 
     def done(self, result: int) -> None:
-        self.cancel_task()
+        """Close now, or once the running task has ended."""
+        if self.is_busy():
+            if self._pending_close is None:
+                self._pending_close = result
+                self.cancel_task()
+                self.status_label.setText(
+                    f"Closing when this finishes: {self._task_label}…"
+                )
+            return
         super().done(result)
+
+    def _close_if_pending(self) -> None:
+        if self._pending_close is not None and not self.is_busy():
+            result, self._pending_close = self._pending_close, None
+            super().done(result)
 
     def _mark_changed(self) -> None:
         self.changed = True
@@ -538,7 +626,11 @@ class ProtonManagerDialog(QDialog):
             return
         client = self.client
 
+        tools_dirs = [target.tools_dir for target in self.targets]
+
         def fetch(_progress, cancelled):
+            for tools_dir in tools_dirs:
+                sweep_stale_temp_files(tools_dir)
             feeds: dict[str, ReleaseFeed] = {}
             errors: dict[str, str] = {}
             for source in SOURCES:
@@ -573,6 +665,26 @@ class ProtonManagerDialog(QDialog):
                 if plans
                 else "Release list loaded."
             )
+        self._select_highlight()
+
+    def _select_highlight(self) -> None:
+        """Select the first highlighted release that is listed, once."""
+        for update in self.highlight:
+            for index in range(self.release_tree.topLevelItemCount()):
+                top = self.release_tree.topLevelItem(index)
+                for child in range(top.childCount()):
+                    item = top.child(child)
+                    value = item.data(0, _ROLE)
+                    key = tuple(value) if isinstance(value, list | tuple) else None
+                    if key != (update.source_id, update.tag) or not (
+                        item.flags() & Qt.ItemFlag.ItemIsEnabled
+                    ):
+                        continue
+                    self.highlight = []
+                    self.tabs.setCurrentIndex(0)
+                    self.release_tree.setCurrentItem(item)
+                    self.release_tree.scrollToItem(item)
+                    return
 
     @Slot()
     def install_selected(self) -> None:
@@ -581,7 +693,7 @@ class ProtonManagerDialog(QDialog):
         if self.is_busy() or target is None or selection is None:
             return
         source, release, asset = selection
-        if installed_build_for(source, release, self.builds):
+        if installed_build_for(source, release, self.builds, asset):
             self.status_label.setText(f"{release.tag} is already installed.")
             return
         client = self.client
@@ -640,6 +752,8 @@ class ProtonManagerDialog(QDialog):
                     break
                 except ProtonBuildError as error:
                     problems.append(f"{plan.release.tag}: {error}")
+                except Exception as error:  # noqa: BLE001 - keep the other updates
+                    problems.append(f"{plan.release.tag}: Unexpected error: {error}")
             return installed, problems
 
         names = ", ".join(plan.release.tag for plan in plans)
@@ -656,22 +770,60 @@ class ProtonManagerDialog(QDialog):
             messages.append("Some updates failed:\n" + "\n".join(problems))
         self.status_label.setText("\n".join(messages) or "Nothing was installed.")
         self._rescan_installed()
-        if problems and self.isVisible():
+        if problems and self._can_show_messages():
             QMessageBox.warning(self, "Proton builds", "\n".join(problems))
+
+    def _launcher_uses(
+        self, provider: UsageProvider | None, build: InstalledBuild
+    ) -> list[str]:
+        if provider is None:
+            return []
+        return [str(item) for item in provider(build.path) if str(item).strip()]
+
+    def _refuse_if_running(self, build: InstalledBuild) -> bool:
+        """Warn and return True when a running game or tool uses ``build``."""
+        try:
+            running = self._launcher_uses(self.running_provider, build)
+        except Exception as error:  # noqa: BLE001 - refuse when unsure
+            running = [f"Could not check running games: {error}"]
+        if not running:
+            return False
+        message = (
+            f"{build.display_name} is in use and cannot be removed now:\n\n"
+            + "\n".join(f"• {item}" for item in running)
+            + "\n\nStop it first."
+        )
+        self.status_label.setText(message)
+        QMessageBox.warning(self, "Remove Proton build", message)
+        return True
 
     def _confirm_remove(self, build: InstalledBuild) -> bool:
         usage = self._usage(build)
+        details = []
+        if usage.is_default:
+            details.append("It is Steam's default compatibility tool.")
+        if usage.app_count:
+            noun = "Steam game uses" if usage.app_count == 1 else "Steam games use"
+            details.append(f"{usage.app_count} {noun} it.")
         if usage.in_use:
-            details = []
-            if usage.is_default:
-                details.append("it is Steam's default compatibility tool")
-            if usage.app_count:
-                noun = "game uses" if usage.app_count == 1 else "games use"
-                details.append(f"{usage.app_count} {noun} it")
-            text = (
-                f"{build.display_name} is in use: {' and '.join(details)}. "
+            details.append(
                 "Steam falls back to another tool for those games after you "
-                "remove it.\n\nRemove it anyway?"
+                "remove it."
+            )
+        try:
+            launcher = self._launcher_uses(self.usage_provider, build)
+        except Exception as error:  # noqa: BLE001 - still let the user decide
+            launcher = [f"Could not check Proton Launcher profiles: {error}"]
+        if launcher:
+            details.append(
+                "Proton Launcher uses it:\n"
+                + "\n".join(f"• {item}" for item in launcher)
+            )
+        if details:
+            text = (
+                f"{build.display_name} is in use.\n\n"
+                + "\n\n".join(details)
+                + f"\n\nRemove it anyway? This deletes {build.path}."
             )
             icon = QMessageBox.Icon.Warning
         else:
@@ -691,16 +843,21 @@ class ProtonManagerDialog(QDialog):
     def remove_selected(self) -> None:
         target = self.current_target()
         build = self._selected_build()
-        if self.is_busy() or target is None or build is None:
+        if self.is_busy() or target is None or build is None or build.system:
             return
-        if not self._confirm_remove(build):
+        if self._refuse_if_running(build) or not self._confirm_remove(build):
+            return
+        # A game may have started while the question was open.
+        if self.is_busy() or self._refuse_if_running(build):
             return
 
         def remove(_progress, _cancelled):
             remove_build(target, build.path)
             return build
 
-        self._start_task(f"Removing {build.display_name}", remove, self._removed)
+        self._start_task(
+            f"Removing {build.display_name}", remove, self._removed, cancellable=False
+        )
 
     def _removed(self, build: InstalledBuild) -> None:
         self.status_label.setText(

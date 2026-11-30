@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 from __future__ import annotations
 
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QEventLoop, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QBrush, QDesktopServices, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -18,42 +19,55 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
     QProgressBar,
+    QProgressDialog,
     QPushButton,
     QSpinBox,
     QStyle,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
+    QWidget,
 )
 
 from .models import GameEntry
 from .save_backups import (
     MAX_KEEP,
     BackupInfo,
-    backup_directory,
+    BackupLocation,
+    MoveReport,
     check_save_path,
     create_backup,
     delete_backup,
     format_size,
     has_save_data,
     list_backups,
+    location_for,
+    mark_location,
+    movable_backups,
+    move_backups,
     normalize_backup_settings,
     portable_save_path,
     resolve_save_path,
     restore_backup,
+    same_location,
     suggest_save_paths,
+    unconfigured_restore_targets,
     user_dir,
 )
 
 REASON_LABELS = {
     "before-launch": "Before launch",
+    "after-exit": "After exit",
     "manual": "Manual",
     "before-restore": "Before restore",
 }
+THIS_COMPUTER = "This computer"
+MACHINE_COLUMN = 4
 
 
 class SaveBackupTask(QThread):
@@ -88,6 +102,228 @@ def describe_save_path(entry: str, prefix: Path) -> tuple[str, bool]:
     if path.exists():
         return str(path), True
     return f"{path}\nNot found", False
+
+
+def _as_location(value: BackupLocation | str) -> BackupLocation:
+    return (
+        value if isinstance(value, BackupLocation) else BackupLocation.from_text(value)
+    )
+
+
+def games_using_global_location(games: dict[str, Any]) -> list[str]:
+    """Game keys whose save backups follow the global folder setting."""
+    keys: list[str] = []
+    for key, data in games.items():
+        settings = data.get("save_backups") if isinstance(data, dict) else None
+        if not normalize_backup_settings(settings).get("location"):
+            keys.append(key)
+    return keys
+
+
+class BackupFolderField(QWidget):
+    """A backup folder chooser; an empty value means the fallback folder."""
+
+    changed = Signal()
+
+    def __init__(
+        self,
+        value: str,
+        fallback: str,
+        parent=None,
+        *,
+        reset_label: str = "Use default",
+    ):
+        super().__init__(parent)
+        self.edit = QLineEdit()
+        self.edit.setReadOnly(True)
+        self.edit.setPlaceholderText(fallback)
+        self.edit.setToolTip(
+            "Point this at a Syncthing, Nextcloud, or Dropbox folder to get your "
+            "save backups on other computers."
+        )
+        self.choose_button = QPushButton("Choose…")
+        self.choose_button.clicked.connect(self._choose)
+        self.reset_button = QPushButton(reset_label)
+        self.reset_button.clicked.connect(lambda: self.set_value(""))
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.edit, 1)
+        layout.addWidget(self.choose_button)
+        layout.addWidget(self.reset_button)
+        self.set_value(value)
+
+    def value(self) -> str:
+        return self.edit.text().strip()
+
+    def set_value(self, value: str) -> None:
+        changed = value.strip() != self.edit.text().strip()
+        self.edit.setText(value.strip())
+        self.reset_button.setEnabled(bool(value.strip()))
+        if changed:
+            self.changed.emit()
+
+    def _choose(self) -> None:
+        start = self.value() or self.edit.placeholderText() or str(Path.home())
+        start_path = Path(start).expanduser()
+        if not start_path.is_dir():
+            start_path = Path.home()
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Choose a folder for save backups", str(start_path)
+        )
+        if chosen:
+            self.set_value(chosen)
+
+
+class _MoveTask(QThread):
+    progressed = Signal(int, int)
+    completed = Signal(object, str)
+
+    def __init__(
+        self,
+        game_keys: list[str],
+        source: BackupLocation,
+        destination: BackupLocation,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._arguments = (game_keys, source, destination)
+        self.cancel_event = threading.Event()
+
+    def run(self) -> None:
+        try:
+            report = move_backups(
+                *self._arguments,
+                progress=lambda done, total: self.progressed.emit(done, total),
+                cancelled=self.cancel_event.is_set,
+            )
+        except Exception as error:  # noqa: BLE001 - reported to the user
+            self.completed.emit(None, str(error) or error.__class__.__name__)
+        else:
+            self.completed.emit(report, "")
+
+
+def run_backup_move(
+    parent: QWidget | None,
+    game_keys: Iterable[str],
+    source: BackupLocation,
+    destination: BackupLocation,
+) -> MoveReport | None:
+    """Move backups off the GUI thread behind a modal progress dialog.
+
+    Returns the report, or None after showing why the move failed (the
+    originals are then untouched).
+    """
+    task = _MoveTask(list(game_keys), source, destination, parent)
+    progress = QProgressDialog("Moving save backups…", "Cancel", 0, 0, parent)
+    progress.setWindowTitle("Save backups")
+    progress.setWindowModality(Qt.WindowModal)
+    progress.setMinimumDuration(0)
+    progress.setAutoClose(False)
+    progress.setAutoReset(False)
+    progress.canceled.connect(task.cancel_event.set)
+    outcome: list[tuple[Any, str]] = []
+    loop = QEventLoop()
+
+    def update(done: int, total: int) -> None:
+        progress.setRange(0, max(total, 1))
+        progress.setValue(done)
+
+    def finished(result: Any, error: str) -> None:
+        outcome.append((result, error))
+        loop.quit()
+
+    task.progressed.connect(update)
+    task.completed.connect(finished)
+    task.start()
+    if not outcome:
+        loop.exec()
+    task.wait()
+    progress.close()
+    progress.deleteLater()
+    task.deleteLater()
+    report, error = outcome[0]
+    if error:
+        QMessageBox.warning(parent, "Move save backups", error)
+        return None
+    if report.left_behind:
+        QMessageBox.information(
+            parent,
+            "Move save backups",
+            "The backups were copied, but these originals could not be deleted:\n"
+            + "\n".join(str(path) for path in report.left_behind),
+        )
+    return report
+
+
+def confirm_backup_location_change(
+    parent: QWidget | None,
+    game_keys: Iterable[str],
+    old: BackupLocation | str,
+    new: BackupLocation | str,
+) -> bool:
+    """Prepare a new backup folder and offer to move this computer's backups.
+
+    Returns False when the change should not be saved: the new folder is not
+    usable, the user cancelled, or moving failed (nothing is lost then).
+    """
+    source, destination = _as_location(old), _as_location(new)
+    if same_location(source, destination):
+        return True
+    if destination.custom:
+        mark_location(destination.root)
+        problem = destination.problem()
+        if problem:
+            QMessageBox.warning(parent, "Save backup folder", problem)
+            return False
+    keys = list(game_keys)
+    count = len(movable_backups(keys, source))
+    if not count:
+        return True
+    noun = "backup" if count == 1 else "backups"
+    answer = QMessageBox.question(
+        parent,
+        "Move save backups",
+        f"Move {count} save {noun} made on this computer from\n{source.root}\nto\n"
+        f"{destination.root}?\n\nEach one is copied and checked before the "
+        "original is deleted. If you choose No, they stay in the old folder and "
+        "are no longer listed.",
+        QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+        QMessageBox.Yes,
+    )
+    if answer == QMessageBox.Cancel:
+        return False
+    if answer != QMessageBox.Yes:
+        return True
+    return run_backup_move(parent, keys, source, destination) is not None
+
+
+def confirm_outside_restore(
+    parent: QWidget | None, label: str, paths: list[Path]
+) -> bool | None:
+    """Ask about restored paths outside the save locations.
+
+    Returns True to restore them too, False to skip them, None to cancel.
+    """
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Warning)
+    box.setWindowTitle("Restore saves")
+    box.setText(
+        f"The backup from {label} also contains saves outside this game's save "
+        "locations on this computer. Restoring them replaces:\n\n"
+        + "\n".join(str(path) for path in paths)
+        + "\n\nThe current saves are backed up first, so you can undo this."
+    )
+    skip = box.addButton("Restore Without These", QMessageBox.AcceptRole)
+    everything = box.addButton("Restore All", QMessageBox.DestructiveRole)
+    box.addButton(QMessageBox.Cancel)
+    box.setDefaultButton(QMessageBox.Cancel)
+    box.exec()
+    clicked = box.clickedButton()
+    if clicked is everything:
+        return True
+    if clicked is skip:
+        return False
+    return None
 
 
 class _SuggestionDialog(QDialog):
@@ -133,12 +369,26 @@ class SaveBackupDialog(QDialog):
         parent=None,
         *,
         restore_disabled_reason: str = "",
+        is_game_running: Callable[[], bool] | None = None,
+        global_location: str = "",
     ):
+        """``settings`` are the saved settings. Backups made from the dialog
+        prune with their ``keep`` value, never with unsaved edits, and use the
+        saved backup folder: the game's ``location`` or ``global_location``.
+        A changed folder takes effect on Save, which offers to move the
+        existing backups first.
+
+        ``is_game_running`` is called right before a restore starts; when it
+        returns True the restore is refused, which covers a game launched
+        while the dialog is open.
+        """
         super().__init__(parent)
         self.game = game
         self.prefix = Path(prefix)
         self._initial = normalize_backup_settings(settings)
         self._restore_disabled_reason = restore_disabled_reason
+        self._is_game_running = is_game_running
+        self._global_location = global_location.strip()
         self._task: SaveBackupTask | None = None
         self.setWindowTitle(f"Save backups - {game.name}")
         self.resize(720, 600)
@@ -179,6 +429,16 @@ class SaveBackupDialog(QDialog):
 
         self.before_launch = QCheckBox("Back up before every launch")
         self.before_launch.setChecked(self._initial["backup_before_launch"])
+        self.after_exit = QCheckBox("Back up when the game exits")
+        self.after_exit.setChecked(bool(self._initial.get("backup_after_exit")))
+        self.after_exit.setToolTip(
+            "Runs a few seconds after the game ends, even when the launcher "
+            "window is closed. Skipped when nothing changed."
+        )
+        automatic = QHBoxLayout()
+        automatic.addWidget(self.before_launch)
+        automatic.addWidget(self.after_exit)
+        automatic.addStretch()
         self.keep = QSpinBox()
         self.keep.setRange(1, MAX_KEEP)
         self.keep.setSuffix(" backups")
@@ -187,13 +447,26 @@ class SaveBackupDialog(QDialog):
             "Older automatic backups are removed first. Manual backups are removed "
             "only when they alone exceed this number."
         )
+        fallback = BackupLocation.from_text(self._global_location).root
+        self.location_field = BackupFolderField(
+            self._initial.get("location", ""),
+            f"Same as Settings: {fallback}",
+            reset_label="Use Settings folder",
+        )
+        self.location_field.changed.connect(self._location_edited)
+        self.location_note = QLabel()
+        self.location_note.setWordWrap(True)
+        self.location_note.setForegroundRole(QPalette.PlaceholderText)
+        self.location_note.hide()
         options = QFormLayout()
-        options.addRow(self.before_launch)
+        options.addRow(automatic)
         options.addRow("Keep", self.keep)
+        options.addRow("Backup folder", self.location_field)
+        options.addRow("", self.location_note)
 
-        self.backup_table = QTableWidget(0, 4)
+        self.backup_table = QTableWidget(0, 5)
         self.backup_table.setHorizontalHeaderLabels(
-            ["Created", "Reason", "Files", "Size"]
+            ["Created", "Reason", "Files", "Size", "Computer"]
         )
         self.backup_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.backup_table.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -201,8 +474,9 @@ class SaveBackupDialog(QDialog):
         self.backup_table.verticalHeader().setVisible(False)
         header = self.backup_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.Stretch)
-        for column in (1, 2, 3):
+        for column in (1, 2, 3, MACHINE_COLUMN):
             header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
+        self.backup_table.setColumnHidden(MACHINE_COLUMN, True)
         self.backup_table.itemSelectionChanged.connect(self._update_buttons)
         self.backup_now_button = QPushButton("Back up now")
         self.backup_now_button.clicked.connect(self._back_up_now)
@@ -258,9 +532,37 @@ class SaveBackupDialog(QDialog):
             {
                 "paths": self._paths(),
                 "backup_before_launch": self.before_launch.isChecked(),
+                "backup_after_exit": self.after_exit.isChecked(),
                 "keep": self.keep.value(),
+                "location": self.location_field.value(),
             }
         )
+
+    def location(self) -> BackupLocation:
+        """The saved backup folder, which every operation in the dialog uses."""
+        return location_for(self._initial, self._global_location)
+
+    def _location_edited(self) -> None:
+        pending = location_for(
+            {"location": self.location_field.value()}, self._global_location
+        )
+        changed = not same_location(pending, self.location())
+        self.location_note.setText(
+            f"Backups go to {pending.root} after you click Save."
+        )
+        self.location_note.setVisible(changed)
+
+    def accept(self) -> None:
+        if self._task is not None:
+            return
+        new = location_for(
+            {"location": self.location_field.value()}, self._global_location
+        )
+        if not confirm_backup_location_change(
+            self, [self.game.key], self.location(), new
+        ):
+            return
+        super().accept()
 
     def _paths(self) -> list[str]:
         return [
@@ -344,7 +646,12 @@ class SaveBackupDialog(QDialog):
     # Backups ---------------------------------------------------------------
 
     def _refresh_backups(self) -> None:
-        backups = list_backups(self.game.key)
+        location = self.location()
+        backups = list_backups(self.game.key, location=location)
+        self.backup_table.setColumnHidden(MACHINE_COLUMN, not location.custom)
+        problem = location.problem()
+        if problem and self._task is None:
+            self.status.setText(problem)
         self.backup_table.setRowCount(len(backups))
         for row, info in enumerate(backups):
             created = QTableWidgetItem(
@@ -358,7 +665,12 @@ class SaveBackupDialog(QDialog):
             size = QTableWidgetItem(format_size(info.total_bytes))
             size.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             size.setToolTip(f"{format_size(info.archive_bytes)} compressed")
-            for column, item in enumerate((created, reason, files, size)):
+            machine = QTableWidgetItem(
+                THIS_COMPUTER if info.local else info.machine or "Unknown"
+            )
+            if info.machine:
+                machine.setToolTip(info.machine)
+            for column, item in enumerate((created, reason, files, size, machine)):
                 self.backup_table.setItem(row, column, item)
         self._update_buttons()
 
@@ -371,17 +683,39 @@ class SaveBackupDialog(QDialog):
 
     def _backup_label(self, info: BackupInfo) -> str:
         created = info.created.astimezone().strftime("%Y-%m-%d %H:%M:%S")
-        return f"{created} ({REASON_LABELS.get(info.reason, info.reason).lower()})"
+        label = f"{created} ({REASON_LABELS.get(info.reason, info.reason).lower()})"
+        return label if info.local else f"{label} made on {info.machine}"
+
+    def _committed_keep(self) -> int:
+        """The saved ``keep`` value; unsaved edits must not delete backups."""
+        return self._initial["keep"]
+
+    def _game_running(self) -> bool:
+        if self._is_game_running is None:
+            return False
+        try:
+            return bool(self._is_game_running())
+        except Exception:  # noqa: BLE001 - refuse to restore when unsure
+            return True
+
+    def _refuse_restore_while_running(self) -> bool:
+        if not self._game_running():
+            return False
+        message = f"Stop {self.game.name} before restoring saves."
+        self.status.setText(message)
+        QMessageBox.warning(self, "Restore saves", message)
+        return True
 
     def _back_up_now(self) -> None:
-        settings = self.settings()
+        # Back up the locations shown, but prune with the saved Keep value.
+        settings = {**self.settings(), "keep": self._committed_keep()}
         if not settings["paths"]:
             self.status.setText("Add a save location first.")
             return
-        key, prefix = self.game.key, self.prefix
+        key, prefix, location = self.game.key, self.prefix, self.location()
 
         def run() -> tuple[BackupInfo | None, bool]:
-            info = create_backup(key, settings, prefix, "manual")
+            info = create_backup(key, settings, prefix, "manual", location=location)
             return info, info is None and has_save_data(settings, prefix)
 
         def finished(result: tuple[BackupInfo | None, bool]) -> None:
@@ -401,20 +735,35 @@ class SaveBackupDialog(QDialog):
 
     def _restore(self) -> None:
         info = self._selected_backup()
-        if info is None:
+        if info is None or self._refuse_restore_while_running():
             return
-        answer = QMessageBox.question(
-            self,
-            "Restore saves",
-            f"Replace the current saves with the backup from "
-            f"{self._backup_label(info)}?\n\nThe current saves are backed up "
-            "first, so you can undo this.",
-            QMessageBox.Yes | QMessageBox.Cancel,
-            QMessageBox.Cancel,
-        )
-        if answer != QMessageBox.Yes:
+        key, prefix, location = self.game.key, self.prefix, self.location()
+        settings = {**self.settings(), "keep": self._committed_keep()}
+        try:
+            outside = unconfigured_restore_targets(
+                key, info, settings, prefix, location=location
+            )
+        except OSError, ValueError:
+            outside = []  # the restore itself reports the problem
+        if outside:
+            include = confirm_outside_restore(self, self._backup_label(info), outside)
+            if include is None:
+                return
+        else:
+            include = False
+            answer = QMessageBox.question(
+                self,
+                "Restore saves",
+                f"Replace the current saves with the backup from "
+                f"{self._backup_label(info)}?\n\nThe current saves are backed "
+                "up first, so you can undo this.",
+                QMessageBox.Yes | QMessageBox.Cancel,
+                QMessageBox.Cancel,
+            )
+            if answer != QMessageBox.Yes:
+                return
+        if self._refuse_restore_while_running():
             return
-        key, prefix, settings = self.game.key, self.prefix, self.settings()
 
         def finished(_snapshot: BackupInfo | None) -> None:
             self.status.setText(
@@ -424,7 +773,14 @@ class SaveBackupDialog(QDialog):
 
         self._start_task(
             "Restoring saves…",
-            lambda: restore_backup(key, info, settings, prefix),
+            lambda: restore_backup(
+                key,
+                info,
+                settings,
+                prefix,
+                location=location,
+                include_unconfigured=include,
+            ),
             finished,
         )
 
@@ -432,18 +788,23 @@ class SaveBackupDialog(QDialog):
         info = self._selected_backup()
         if info is None:
             return
+        shared = (
+            ""
+            if info.local
+            else " It is deleted on every computer that syncs this folder."
+        )
         answer = QMessageBox.question(
             self,
             "Delete backup",
             f"Delete the backup from {self._backup_label(info)}? This cannot be "
-            "undone.",
+            f"undone.{shared}",
             QMessageBox.Yes | QMessageBox.Cancel,
             QMessageBox.Cancel,
         )
         if answer != QMessageBox.Yes:
             return
         try:
-            delete_backup(self.game.key, info)
+            delete_backup(self.game.key, info, location=self.location())
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "Delete backup", str(error))
         else:
@@ -451,9 +812,8 @@ class SaveBackupDialog(QDialog):
         self._refresh_backups()
 
     def _open_folder(self) -> None:
-        directory = backup_directory(self.game.key)
         try:
-            directory.mkdir(parents=True, exist_ok=True)
+            directory = self.location().prepare_game_directory(self.game.key)
         except OSError as error:
             QMessageBox.warning(self, "Save backups", str(error))
             return

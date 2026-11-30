@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
-from enum import Enum
+from dataclasses import asdict, dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -12,9 +12,38 @@ DEFAULT_NON_STEAM_WINEDLLOVERRIDES = (
 DEFAULT_WEMOD_WINEDLLOVERRIDES = "version=n,b"
 
 
-class GameSource(str, Enum):
+class GameSource(StrEnum):
     STEAM = "steam"
     SHORTCUT = "shortcut"
+    # Installed Windows games imported read-only from other launchers, and
+    # executables added by hand ("Add game…").
+    HEROIC_EPIC = "heroic-epic"
+    HEROIC_GOG = "heroic-gog"
+    HEROIC_AMAZON = "heroic-amazon"
+    LUTRIS = "lutris"
+    BOTTLES = "bottles"
+    CUSTOM = "custom"
+
+    @property
+    def is_steam(self) -> bool:
+        """Whether Steam knows the game (Steam app or non-Steam shortcut)."""
+        return self in {GameSource.STEAM, GameSource.SHORTCUT}
+
+    @property
+    def display_name(self) -> str:
+        return _SOURCE_NAMES[self]
+
+
+_SOURCE_NAMES = {
+    GameSource.STEAM: "Steam",
+    GameSource.SHORTCUT: "non-Steam",
+    GameSource.HEROIC_EPIC: "Heroic · Epic",
+    GameSource.HEROIC_GOG: "Heroic · GOG",
+    GameSource.HEROIC_AMAZON: "Heroic · Amazon",
+    GameSource.LUTRIS: "Lutris",
+    GameSource.BOTTLES: "Bottles",
+    GameSource.CUSTOM: "Custom",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,17 +71,43 @@ class GameEntry:
     default_executable: str = ""
     launch_options: tuple[SteamLaunchOption, ...] = ()
     default_uses_native_runtime: bool = False
+    # Steam Linux Runtime container a native launch must run inside, such as
+    # "SteamLinuxRuntime_sniper", and its install directory when installed.
+    linux_runtime: str = ""
+    linux_runtime_dir: Path | None = None
+    # Games from other launchers: the launcher's own stable ID for the game
+    # (Epic/GOG/Amazon app name, Lutris config name, Bottles program, or the
+    # ID "Add game…" generated). It replaces the Steam root and app ID in
+    # ``key``. ``app_id`` is then only a derived local number.
+    external_id: str = ""
+    # Compatibility-data directory (the folder that holds ``pfx/``) to use
+    # instead of Steam's compatdata/<app ID>.
+    prefix_dir: Path | None = None
+    default_arguments: str = ""
 
     @property
     def key(self) -> str:
+        if not self.source.is_steam:
+            return f"{self.source.value}:{self.external_id}"
         return f"{self.source.value}:{self.steam_root}:{self.app_id}"
 
     @property
     def default_prefix(self) -> Path:
+        if self.prefix_dir is not None:
+            return self.prefix_dir
         return self.library_root / "steamapps" / "compatdata" / str(self.app_id)
 
     @property
+    def default_overlay_app_id(self) -> str:
+        """The app ID a new profile gives the Steam overlay; shortcuts use 480."""
+        if self.source == GameSource.SHORTCUT:
+            return "480"
+        return str(self.app_id) if self.source == GameSource.STEAM else ""
+
+    @property
     def label(self) -> str:
+        if not self.source.is_steam:
+            return f"{self.name} ({self.source.display_name})"
         suffix = "non-Steam" if self.source == GameSource.SHORTCUT else "Steam"
         return f"{self.name} - {self.app_id} ({suffix})"
 
@@ -103,6 +158,8 @@ class LaunchProfile:
     launch_wemod: bool = False
     enable_gamemode: bool = False
     enable_mangohud: bool = False
+    # Write a MangoHud frame-time log and summarize it after the session.
+    record_performance: bool = False
     enable_gamescope: bool = False
     enable_wayland: bool = False
     prefer_discrete_gpu: bool = False
@@ -130,6 +187,17 @@ class LaunchProfile:
     prefer_sdl_input: bool = False
     enable_wayland_raw_input: bool = False
     dxvk_hud: str = "off"
+    # DXVK/VKD3D-Proton tuning (dxvk_tuning.py): FPS cap (0 = off),
+    # comma-separated VKD3D_CONFIG flags, VKD3D_FEATURE_LEVEL ("" = default)
+    # and the managed dxvk.conf text.
+    dxvk_frame_rate: int = 0
+    hide_nvidia_gpu: bool = False
+    vkd3d_config: str = ""
+    vkd3d_feature_level: str = ""
+    dxvk_conf: str = ""
+    # DLL name → Wine load order ("n,b", "b,n", "n", "b", "" = disabled),
+    # merged into WINEDLLOVERRIDES by dll_overrides.game_dll_overrides.
+    dll_overrides: dict[str, str] = field(default_factory=dict)
     wine_debug: str = ""
     gamescope_window_mode: str = "borderless"
     gamescope_game_width: int = 0
@@ -145,6 +213,18 @@ class LaunchProfile:
     gamescope_extra_arguments: str = ""
     use_default_proton: bool = True
     use_native_runtime: bool = False
+    # Compatibility folder this profile launches in instead of the game's
+    # prefix (profile_prefix.py); empty means the game's prefix.
+    profile_prefix: str = ""
+    # Host commands around the launch (launch_hooks.py): shell commands run
+    # before the launch and after the session ends, and a wrapper program
+    # placed in front of the game command.
+    pre_launch_command: str = ""
+    pre_launch_abort_on_failure: bool = True
+    pre_launch_timeout: int = 60
+    post_exit_command: str = ""
+    post_exit_timeout: int = 60
+    wrapper_command: str = ""
     followup_enabled: bool = False
     wait_for_executable: str = ""
     wait_for_primary_executable: bool = False

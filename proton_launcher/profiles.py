@@ -11,7 +11,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .dll_overrides import clean_overrides as clean_dll_overrides
+from .dxvk_tuning import FEATURE_LEVELS
+from .launch_hooks import DEFAULT_TIMEOUT as HOOK_DEFAULT_TIMEOUT
+from .launch_hooks import valid_timeout as valid_hook_timeout
+from .library_view import (
+    LibraryFilter,
+    default_filter_setting,
+    normalize_notes,
+    normalize_tags,
+    valid_filter_setting,
+)
 from .models import LaunchProfile
+from .new_game_defaults import apply_new_game_defaults, clean_new_game_defaults
+from .performance import valid_history as valid_performance_history
 
 CONFIG_FORMAT = "proton-launcher"
 SCHEMA_VERSION = 1
@@ -32,6 +45,27 @@ def default_settings() -> dict[str, Any]:
         "auto_hide_after_launch": False,
         "library_sort": "name",
         "show_hidden_games": False,
+        # Game list filters (library_view.LibraryFilter) and View > Show
+        # library sidebar.
+        "library_filter": default_filter_setting(),
+        "show_library_sidebar": False,
+        # Games added with "Add game…": {"id", "name", "executable", "prefix"}.
+        "custom_games": [],
+        # Empty: $XDG_DATA_HOME/proton-launcher/save-backups.
+        "save_backup_location": "",
+        "check_proton_updates": True,
+        "proton_update_last_check": 0,
+        "proton_update_dismissed": [],
+        # Startup check for games whose executable is gone (missing_games.py);
+        # dismissed maps a game key to the problem that was ignored.
+        "check_missing_games": True,
+        "missing_games_dismissed": {},
+        # Partial profile a new game's Default profile starts with
+        # (new_game_defaults.py).
+        "new_game_defaults": {},
+        # Settings > Integrations; sent only to SteamGridDB (steamgriddb.py).
+        # Plain text, like the rest of this file, which is written mode 0600.
+        "steamgriddb_api_key": "",
     }
 
 
@@ -105,6 +139,13 @@ GAME_METADATA_FIELDS = (
     ("favorite", False, lambda value: isinstance(value, bool)),
     ("hidden", False, lambda value: isinstance(value, bool)),
     ("save_backups", {}, lambda value: isinstance(value, dict)),
+    ("performance_sessions", [], valid_performance_history),
+    # The game's name, kept so a game that is gone can still be named.
+    ("name", "", lambda value: isinstance(value, str)),
+)
+# Optional fields inside a game's "save_backups": (key, default, validator).
+SAVE_BACKUP_FIELDS = (
+    ("backup_after_exit", False, lambda value: isinstance(value, bool)),
 )
 
 
@@ -132,13 +173,21 @@ class ConfigValidator:
         "followup_command",
         "followup_arguments",
         "dxvk_hud",
+        "vkd3d_config",
+        "vkd3d_feature_level",
+        "dxvk_conf",
         "wine_debug",
         "gamescope_window_mode",
         "gamescope_scaler",
         "gamescope_filter",
         "gamescope_extra_arguments",
+        "profile_prefix",
+        "pre_launch_command",
+        "post_exit_command",
+        "wrapper_command",
     }
     PROFILE_BOOLEANS = {
+        "pre_launch_abort_on_failure",
         "use_default_proton",
         "use_native_runtime",
         "run_as_admin",
@@ -148,6 +197,7 @@ class ConfigValidator:
         "launch_wemod",
         "enable_gamemode",
         "enable_mangohud",
+        "record_performance",
         "enable_gamescope",
         "enable_wayland",
         "prefer_discrete_gpu",
@@ -165,6 +215,7 @@ class ConfigValidator:
         "disable_esync",
         "disable_fsync",
         "use_wined3d",
+        "hide_nvidia_gpu",
         "enable_proton_log",
         "force_large_address_aware",
         "prefer_sdl_input",
@@ -184,6 +235,7 @@ class ConfigValidator:
         "gamescope_sharpness",
         "lsfg_multiplier",
         "lsfg_flow_scale",
+        "dxvk_frame_rate",
     }
 
     @classmethod
@@ -261,6 +313,18 @@ class ConfigValidator:
                     "WeMod launcher path must be text",
                 )
             )
+        if not isinstance(settings.get("steamgriddb_api_key"), str):
+            settings["steamgriddb_api_key"] = ""
+            changed = True
+            issues.append(
+                ValidationIssue(
+                    "$.settings.steamgriddb_api_key",
+                    "warning",
+                    "cleared an invalid SteamGridDB API key",
+                    True,
+                    "",
+                )
+            )
         if settings.get("close_behavior") not in {
             "ask",
             "tray",
@@ -310,6 +374,66 @@ class ConfigValidator:
                     False,
                 )
             )
+        # Save backup folder and Proton build update notices.
+        for key, valid in (
+            ("save_backup_location", lambda value: isinstance(value, str)),
+            ("check_proton_updates", lambda value: isinstance(value, bool)),
+            ("proton_update_last_check", _non_negative_number),
+            (
+                "proton_update_dismissed",
+                lambda value: isinstance(value, list)
+                and all(isinstance(item, str) for item in value),
+            ),
+            ("check_missing_games", lambda value: isinstance(value, bool)),
+            (
+                "missing_games_dismissed",
+                lambda value: isinstance(value, dict)
+                and all(isinstance(item, str) for item in value.values()),
+            ),
+        ):
+            if not valid(settings.get(key)):
+                settings[key] = deepcopy(defaults[key])
+                changed = True
+                issues.append(
+                    ValidationIssue(
+                        f"$.settings.{key}",
+                        "warning",
+                        f"reset invalid {key.replace('_', ' ')}",
+                        True,
+                        defaults[key],
+                    )
+                )
+        # Library filters keep the known filter IDs and normalised tags.
+        if not valid_filter_setting(settings.get("library_filter")):
+            settings["library_filter"] = LibraryFilter.from_setting(
+                settings.get("library_filter")
+            ).to_setting()
+            changed = True
+            issues.append(
+                ValidationIssue(
+                    "$.settings.library_filter",
+                    "warning",
+                    "normalised library filter",
+                    True,
+                    settings["library_filter"],
+                )
+            )
+        if not isinstance(settings.get("show_library_sidebar"), bool):
+            settings["show_library_sidebar"] = False
+            changed = True
+            issues.append(
+                ValidationIssue(
+                    "$.settings.show_library_sidebar",
+                    "warning",
+                    "reset invalid library sidebar setting",
+                    True,
+                    False,
+                )
+            )
+        if cls._validate_custom_games(settings, issues):
+            changed = True
+        if cls._validate_new_game_defaults(settings, issues):
+            changed = True
         proton = settings.get("default_proton")
         if not isinstance(proton, dict):
             issues.append(
@@ -409,6 +533,38 @@ class ConfigValidator:
                             default,
                         )
                     )
+            # Tags and notes (library_view): cleaned and capped, not dropped.
+            for key, normalize in (
+                ("tags", normalize_tags),
+                ("notes", normalize_notes),
+            ):
+                if key in game and game[key] != (cleaned := normalize(game[key])):
+                    game[key] = cleaned
+                    changed = True
+                    issues.append(
+                        ValidationIssue(
+                            f"{game_path}.{key}",
+                            "warning",
+                            f"normalised {key}",
+                            True,
+                            cleaned,
+                        )
+                    )
+            backups = game.get("save_backups")
+            for key, default, valid in SAVE_BACKUP_FIELDS:
+                if isinstance(backups, dict) and key in backups:
+                    if not valid(backups[key]):
+                        backups[key] = default
+                        changed = True
+                        issues.append(
+                            ValidationIssue(
+                                f"{game_path}.save_backups.{key}",
+                                "warning",
+                                f"reset invalid {key.replace('_', ' ')}",
+                                True,
+                                default,
+                            )
+                        )
             profiles = game.get("profiles")
             if profiles is None:
                 profiles = {}
@@ -467,6 +623,83 @@ class ConfigValidator:
                 )
             )
 
+    @staticmethod
+    def _validate_custom_games(
+        settings: dict[str, Any], issues: list[ValidationIssue]
+    ) -> bool:
+        """Check "Add game…" records; returns whether duplicates were removed."""
+        value = settings.get("custom_games")
+        if not isinstance(value, list) or not all(
+            isinstance(item, dict)
+            and all(
+                isinstance(item.get(name), str)
+                for name in ("id", "name", "executable", "prefix")
+            )
+            and item["id"].strip()
+            for item in value
+        ):
+            issues.append(
+                ValidationIssue(
+                    "$.settings.custom_games",
+                    "error",
+                    "custom games must be objects with text id, name, executable "
+                    "and prefix values",
+                )
+            )
+            return False
+        # The ID is part of the game key; a copied entry would share profiles.
+        unique: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in value:
+            if item["id"] not in seen:
+                seen.add(item["id"])
+                unique.append(item)
+        if len(unique) == len(value):
+            return False
+        settings["custom_games"] = unique
+        issues.append(
+            ValidationIssue(
+                "$.settings.custom_games",
+                "warning",
+                "removed custom games with duplicate IDs",
+                True,
+                unique,
+            )
+        )
+        return True
+
+    @classmethod
+    def _validate_new_game_defaults(
+        cls, settings: dict[str, Any], issues: list[ValidationIssue]
+    ) -> bool:
+        """Keep only allowed, valid fields in the new-game profile template."""
+        value = settings.get("new_game_defaults")
+
+        def profile_errors(data: dict[str, Any]) -> set[str]:
+            found: list[ValidationIssue] = []
+            cls._validate_profile(deepcopy(data), "", "", "$.template", found)
+            return {
+                issue.path.rsplit(".", 1)[-1]
+                for issue in found
+                if issue.severity == "error" or issue.auto_repairable
+            }
+
+        cleaned, dropped = clean_new_game_defaults(value, profile_errors)
+        if not dropped:
+            return False
+        settings["new_game_defaults"] = cleaned
+        issues.append(
+            ValidationIssue(
+                "$.settings.new_game_defaults",
+                "warning",
+                "removed fields a new game's profile cannot start with: "
+                + ", ".join(dropped),
+                True,
+                cleaned,
+            )
+        )
+        return True
+
     @classmethod
     def _validate_profile(
         cls,
@@ -522,6 +755,23 @@ class ConfigValidator:
                 issues.append(
                     ValidationIssue(f"{path}.{key}", "error", f"{key} must be text")
                 )
+        own_prefix = profile.get("profile_prefix")
+        if (
+            isinstance(own_prefix, str)
+            and own_prefix.strip()
+            and not Path(os.path.expanduser(own_prefix.strip())).is_absolute()
+        ):
+            profile["profile_prefix"] = ""
+            changed = True
+            issues.append(
+                ValidationIssue(
+                    f"{path}.profile_prefix",
+                    "warning",
+                    "cleared a profile prefix that is not an absolute path",
+                    True,
+                    "",
+                )
+            )
         for key in cls.PROFILE_BOOLEANS:
             if not isinstance(profile.get(key), bool):
                 issues.append(
@@ -572,6 +822,7 @@ class ConfigValidator:
             "gamescope_scaler": {"auto", "integer", "fit", "fill", "stretch"},
             "gamescope_filter": {"linear", "nearest", "fsr", "nis", "pixel"},
             "lsfg_mode": {"auto", "off", "profile", "custom"},
+            "vkd3d_feature_level": {"", *FEATURE_LEVELS},
         }
         for key, allowed in allowed_values.items():
             if profile.get(key) not in allowed:
@@ -591,6 +842,35 @@ class ConfigValidator:
                     f"{path}.gamescope_sharpness",
                     "error",
                     "gamescope_sharpness must be between 0 and 20",
+                )
+            )
+        # Pre-launch and post-exit command timeouts (launch_hooks.py).
+        for key in ("pre_launch_timeout", "post_exit_timeout"):
+            if not valid_hook_timeout(profile.get(key)):
+                profile[key] = HOOK_DEFAULT_TIMEOUT
+                changed = True
+                issues.append(
+                    ValidationIssue(
+                        f"{path}.{key}",
+                        "warning",
+                        f"reset {key.replace('_', ' ')} to {HOOK_DEFAULT_TIMEOUT}",
+                        True,
+                        HOOK_DEFAULT_TIMEOUT,
+                    )
+                )
+        # Structured DLL overrides (dll_overrides.py): normalise names and drop
+        # entries Wine cannot use.
+        overrides, repaired = clean_dll_overrides(profile.get("dll_overrides"))
+        if repaired:
+            profile["dll_overrides"] = overrides
+            changed = True
+            issues.append(
+                ValidationIssue(
+                    f"{path}.dll_overrides",
+                    "warning",
+                    "normalized DLL overrides and removed invalid entries",
+                    True,
+                    overrides,
                 )
             )
         delay = profile.get("followup_delay")
@@ -676,13 +956,24 @@ class ConfigStore:
                 os.replace(older, newer)
         shutil.copy2(self.path, self.path.with_name(f"{self.path.name}.bak.1"))
 
-    def ensure_game(self, game_key: str, template: LaunchProfile | None = None) -> None:
-        if game_key in self.data["games"]:
-            return
-        profile = template or default_profile(game_key)
+    def new_game_profile(
+        self, game_key: str, template: LaunchProfile | None = None
+    ) -> LaunchProfile:
+        """The Default profile ensure_game would store; stores nothing."""
+        # Settings → New game defaults; never applied to existing games.
+        profile = apply_new_game_defaults(
+            template or default_profile(game_key),
+            self.settings.get("new_game_defaults"),
+        )
         profile.id = DEFAULT_PROFILE_ID
         profile.name = "Default"
         profile.game_key = game_key
+        return profile
+
+    def ensure_game(self, game_key: str, template: LaunchProfile | None = None) -> None:
+        if game_key in self.data["games"]:
+            return
+        profile = self.new_game_profile(game_key, template)
         self.data["games"][game_key] = {
             "prefix_override": "",
             "last_profile_id": DEFAULT_PROFILE_ID,
@@ -742,4 +1033,12 @@ class ConfigStore:
 
     def set_prefix_override(self, game_key: str, path: str) -> None:
         self.game_data(game_key)["prefix_override"] = path
+        self.save()
+
+    def set_profile_prefix(self, game_key: str, profile_id: str, path: str) -> None:
+        """Set one stored profile's own prefix without saving other edits."""
+        profiles = self.game_data(game_key)["profiles"]
+        if profile_id not in profiles:
+            raise ValueError("Save the profile first")
+        profiles[profile_id]["profile_prefix"] = path
         self.save()
